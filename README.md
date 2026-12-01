@@ -1,0 +1,96 @@
+# poe2-advisor
+
+PoB2 のビルドを読み込み、公式トレードの出品を1部位ずつ差し替えて評価する stdio MCP サーバー。Python 3.12 以上を使う。
+
+## 起動
+
+このディレクトリで次を実行する。Windows x64 のセットアップは公式ポータブル版の ZIP（約383 MB）と対応する HeadlessWrapper を取得し、SHA-256 を確認してユーザーのキャッシュに展開する。初回の load・stats・audit にはセットアップを省略できる。
+
+```powershell
+uv sync --locked --python 3.12
+uv run --locked poe2-advisor setup pob2
+uv run --locked poe2-advisor
+```
+
+Muse の stdio サーバー設定例。最初の引数に続くパスをプロジェクトの実際の場所に合わせる。
+
+```json
+{
+  "mcpServers": {
+    "poe2-advisor": {
+      "command": "uv",
+      "args": ["--directory", "D:/Project/Development/PoE2 Build Advisor MCP", "run", "--locked", "poe2-advisor"]
+    }
+  }
+}
+```
+
+各 MCP プロセスが名前付きスロットをメモリに持つ。次のセッションで再利用するビルドは export で保存する。LuaJIT は初回の再計算で起動し、サーバー終了時に停止する。Windows では公式配布物の LuaJIT DLL を子プロセスで実行する。他 OS では対応コミットの `src` ディレクトリ、LuaJIT 2.1、lua-utf8 などの依存を利用者が用意し、`POE2_ADVISOR_POB2` と必要に応じて `POE2_ADVISOR_LUAJIT` を指定する。実機検証環境は Windows x64。
+
+## ツール
+
+| ツール | 入力と用途 |
+|---|---|
+| `poe2_pob_load` | `code` に共有コード、PoB2 XML、または `https://pobb.in/<id>` を渡す。既定スロットは `main`。 |
+| `poe2_pob_stats` | 選択中のビルドの保存値と Config を返す。移動速度とクリティカル倍率の単位は %。元素 Max Hit が個別の場合は `max_hit_by_element` を参照。 |
+| `poe2_pob_audit` | 耐性、属性要求、Spirit、レベル別の生存目安、武器セットの不一致を検査する。目安値の出所は `target_source` に含む。 |
+| `poe2_pob_eval_item` | `slot`、`equip_slot`、`item_text` を指定して再計算する。評価後は元の XML から復元する。 |
+| `poe2_pob_apply_item` | 評価と同じ入力で差し替えを確定する。以後の stats・audit・export は適用後の状態を参照する。 |
+| `poe2_pob_export` | `format` に `code` または `xml` を指定する。 |
+| `poe2_trade_search` | 部位、必須 mod 条件、Exalted 建て上限を指定する。既定10件、最大20件。レート制限時は `truncated`、`reason`、`retry_after` を確認する。 |
+| `poe2_price_check` | ユニーク名またはアイテムテキストを指定する。分位点は実際に取得した価格順の出品サンプルが対象。ユニークの7日傾向は poe2scout の日次履歴。ベース種別による照合時は対象範囲を warnings で知らせる。 |
+| `poe2_find_upgrades` | 部位、予算、目的、任意の `required_filters`・`keep_mods` で最大20候補を評価する。`by_score` と `by_gain` に順位を返す。 |
+
+例えば load 後に、次の引数で Boots の候補を比較できる。現在装備に指定 mod がなければ理由を返す。
+
+```json
+{
+  "slot": "main",
+  "equip_slot": "Boots",
+  "budget_exalted": 100,
+  "objective": "balanced",
+  "required_filters": [{"text": "#% increased Movement Speed", "min": 25}],
+  "keep_mods": ["movement_speed"],
+  "socket_mode": "as_listed"
+}
+```
+
+装備評価・適用・厳選で `socket_mode` に `transfer_current` を指定すると、候補の既存ソケットに現在装備の Rune / Soul Core を移した場合の数値を返す。Jewel には `jewel_socket` で割り当て済みのノード ID を渡す。武器セット I / II は別の部位として扱う。単一スロット制限に該当する武器変更はエラーになる。
+
+## 設定と数値の読み方
+
+`POE2_ADVISOR_CONFIG` に TOML ファイルのパスを指定して同名の設定を上書きできる。レベル帯の `bands` を指定した場合は配列全体を置き換える。連絡先は `POE2_ADVISOR_CONTACT` からも指定できる。
+
+```toml
+patch = "0.5.5"
+league = "Forbidden Rites"
+contact = "poe2mcp@muse.ai"
+online_only = true
+indexed = "1week"
+calc_timeout = 30
+dps_loss_limit = 0.10
+ehp_loss_limit = 0.15
+```
+
+- `patch` と `league` は設定した分析対象を表す。保存値は `pob_saved_stats`、適用後と候補評価は `pob_recalculated`。保存 XML にない値や非有限値は `null` と警告になる。Full DPS が0のまま保存されたビルドでは、絶対デルタ順に切り替える。
+- 検索のオンライン・鮮度条件は search に送信する。取得後に同一セラー・同一装備を重複排除し、有効な価格が10件以上なら p10 未満を除く。除外件数は取得後に観測できた件数。価格上限は公式サイトの Exalted 相当で検索し、取得後にも採用レートで検査する。
+- 歴史的な出品価格の分布と区別するため、`price_check` は取得件数・集計件数・検索ヒット総数を別々に返す。poe2scout と poe.ninja の通貨レートは観測時刻付き。各出品の `rate_source` で採用元を確認できる。
+- キャッシュとレート制限状態は `~/.cache/poe2-advisor/market.sqlite3` に保存する。trade2 は60秒、相場・レートは10分。通信は未認証で行い、fetch 結果は公開表示用フィールドとアイテムテキストだけを保存する。
+- Config の既定値と保存済み入力は `boss_source` で区別する。複合スキルで選択されたサブスキルを XML から特定できない場合は警告が付く。audit のキーストーン判定はツリー 0_1〜0_5 の割当と装備テキストから確定できるものを対象とする。
+
+## 検証
+
+```powershell
+uv run --locked pytest -q
+uv run --locked python scripts/trade2_spike.py
+```
+
+後者は実際の trade2 に検索1回と最大10件の fetch 1回を送る。2026-12-01 に Forbidden Rites で両方 HTTP 200 を確認。観測した IP 制限は search が 5/10秒、15/60秒、30/300秒、600/21600秒、fetch が 12/4秒、16/12秒、50/300秒、1000/21600秒。本体は応答ヘッダーから都度判定する。鑑定済み出品5件を PoB2 で実際に読み込み、Rune 付き・固有スキル付き装備を含めて評価できた。
+
+Windows の公式デスクトップ版 v0.23.1 で提供されたレベル93 Blood Mage を照合した。保存値は EHP 29,722、物理・元素・カオス Max Hit は 12,413 / 43,776 / 37,751。Rune 付き Boots の変更を独立に再現すると、適用後の export とデスクトップで再保存した105項目の PlayerStat が一致した。20連続評価、プロセス強制終了後の再試行、異なる武器形式の拒否も実行した。同じビルドで公式 Helmet 出品の推奨1位を照合し、Life +222・EHP +4,246 が一致した。これらは検証時点の観測値。
+
+## 依存とデータの出所
+
+- MCP Python SDK / FastMCP と Pydantic は MIT、HTTPX は BSD-3-Clause。Python 依存は `uv.lock` に記録する。
+- 計算は MIT ライセンスの Path of Building Community (PoE2) v0.23.1、コミット `7d6f530cbdab20389ff8bc6ba97a37ac27f74e41` を使用。セットアップは配布物のライセンスを含めて展開する。データは Grinding Gear Games に帰属し、stat ID は固定した PoB2 同梱の公式 trade2 データ表をローカルで読む。[上流のライセンス](https://github.com/PathOfBuildingCommunity/PathOfBuilding-PoE2/blob/7d6f530cbdab20389ff8bc6ba97a37ac27f74e41/LICENSE.md)
+- 出品は公式 trade2、ユニークの日次履歴・通貨レートは poe2scout、補助レートは poe.ninja の PoE2 economy を参照する。実ビルドの共有コード・XML はリポジトリに含めない。[poe2scout API](https://api.poe2scout.com/openapi/v1.json)

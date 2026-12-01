@@ -1,0 +1,24 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "poe2-advisor"
+version = "0.1.0"
+description = "PoE2 build inspection over MCP stdio"
+readme = "README.md"
+requires-python = ">=3.12"
+dependencies = ["mcp>=1.12,<2", "httpx>=0.27,<1", "pydantic>=2.7,<3"]
+
+[project.scripts]
+poe2-advisor = "poe2_advisor.server:main"
+
+[dependency-groups]
+dev = ["pytest>=8,<10"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+
+[tool.ruff]
+line-length = 110
+target-version = "py312"

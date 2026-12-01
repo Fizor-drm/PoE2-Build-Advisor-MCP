@@ -1,0 +1,29 @@
+# Working profile supplied in the v0.2 specification (2026-12-01).
+patch = "0.5.5"
+league = "Forbidden Rites"
+contact = "poe2mcp@muse.ai"
+
+# Advisor heuristics, pending calibration on additional real builds.
+[[bands]]
+min_level = 1
+life = 0
+energy_shield = 0
+max_hit = 0
+
+[[bands]]
+min_level = 40
+life = 800
+energy_shield = 400
+max_hit = 1000
+
+[[bands]]
+min_level = 65
+life = 1800
+energy_shield = 1200
+max_hit = 2500
+
+[[bands]]
+min_level = 85
+life = 2500
+energy_shield = 1800
+max_hit = 4000
