@@ -12,6 +12,7 @@ from pathlib import Path
 import httpx
 
 from .codec import InputError
+from .settings import trust_env
 
 
 class Limited(InputError):
@@ -78,7 +79,7 @@ def cached(url, ttl, *, payload=None, policy="", headers=None, project=lambda da
                     raise Limited(blocked - now)
             options = {
                 "timeout": 10,
-                "trust_env": False,
+                "trust_env": trust_env(),
                 "headers": headers or {"User-Agent": "poe2-advisor/0.1"},
             }
             with httpx.Client(**options) as client:

@@ -28,6 +28,28 @@ class Settings(BaseModel):
     ehp_loss_limit: float = Field(default=0.15, ge=0, le=1)
 
 
+_TRUST_ENV_VALUES = {"1", "true", "yes", "on"}
+_no_proxy_sanitized = False
+
+
+def trust_env() -> bool:
+    """Opt-in to httpx environment settings (proxies) via POE2_ADVISOR_TRUST_ENV.
+
+    Disabled by default so behaviour on a direct connection is unchanged.
+    When enabled, IPv6 entries are dropped from NO_PROXY / no_proxy because
+    httpx cannot parse them and would fail every request.
+    """
+    global _no_proxy_sanitized
+    enabled = os.getenv("POE2_ADVISOR_TRUST_ENV", "").strip().lower() in _TRUST_ENV_VALUES
+    if enabled and not _no_proxy_sanitized:
+        _no_proxy_sanitized = True
+        for key in ("NO_PROXY", "no_proxy"):
+            if value := os.getenv(key):
+                kept = [e for e in value.split(",") if "::" not in e and not e.strip().startswith("[")]
+                os.environ[key] = ",".join(kept)
+    return enabled
+
+
 def read_settings() -> Settings:
     values = tomllib.loads(files("poe2_advisor").joinpath("defaults.toml").read_text(encoding="utf-8"))
     if path := os.getenv("POE2_ADVISOR_CONFIG"):

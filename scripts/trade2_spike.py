@@ -7,7 +7,7 @@ from urllib.parse import quote
 import httpx
 
 from poe2_advisor.listing import item_text
-from poe2_advisor.settings import read_settings
+from poe2_advisor.settings import read_settings, trust_env
 
 BASE = "https://www.pathofexile.com/api/trade2"
 
@@ -55,7 +55,7 @@ def run(league):
         "sort": {"price": "asc"},
     }
     with httpx.Client(
-        trust_env=False, headers={"User-Agent": "poe2-advisor/0.1 (read-only trade2 spike)"}, timeout=10
+        trust_env=trust_env(), headers={"User-Agent": "poe2-advisor/0.1 (read-only trade2 spike)"}, timeout=10
     ) as client:
         print(f"Anonymous search: {league}", flush=True)
         response = client.post(f"{BASE}/search/poe2/{quote(league, safe='')}", json=query)

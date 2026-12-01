@@ -59,7 +59,7 @@ Muse の stdio サーバー設定例。最初の引数に続くパスをプロ�
 
 ## 設定と数値の読み方
 
-`POE2_ADVISOR_CONFIG` に TOML ファイルのパスを指定して同名の設定を上書きできる。レベル帯の `bands` を指定した場合は配列全体を置き換える。連絡先は `POE2_ADVISOR_CONTACT` からも指定できる。
+`POE2_ADVISOR_CONFIG` に TOML ファイルのパスを指定して同名の設定を上書きできる。レベル帯の `bands` を指定した場合は配列全体を置き換える。連絡先は `POE2_ADVISOR_CONTACT` からも指定できる。HTTP は既定で環境変数のプロキシ設定を使わない。プロキシ経由でしか外に出られない環境では `POE2_ADVISOR_TRUST_ENV=1` を指定すると `HTTP_PROXY` などの環境設定を使うようになる（有効時は httpx が解釈できない IPv6 項目を `NO_PROXY` から取り除く）。
 
 ```toml
 patch = "0.5.5"

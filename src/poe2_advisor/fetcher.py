@@ -5,6 +5,7 @@ from urllib.parse import urljoin
 import httpx
 
 from .codec import InputError, too_large
+from .settings import trust_env
 
 MAX_DOWNLOAD = 1024**2
 SHARE = re.compile(r"https://pobb\.in/([A-Za-z0-9_-]+)(?:/raw)?/?", re.ASCII | re.IGNORECASE)
@@ -25,7 +26,7 @@ async def fetch(url: str, transport: httpx.AsyncBaseTransport | None = None) -> 
             httpx.AsyncClient(
                 transport=transport,
                 follow_redirects=False,
-                trust_env=False,
+                trust_env=trust_env(),
                 headers={"Accept-Encoding": "identity"},
             ) as client,
         ):
