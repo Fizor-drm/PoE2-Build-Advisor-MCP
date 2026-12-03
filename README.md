@@ -43,7 +43,7 @@ Muse の stdio サーバー設定例。最初の引数に続くパスをプロ�
 
 ### ビルド作成・編集（v0.2.2 Phase A）
 
-以下のツールは固定版 PoB2 ランタイムで動く。新規ビルドは `poe2_pob_create` で名前付きスロットに作り、編集後は既存の `poe2_pob_export` でコードを書き出す。最適化とレベル帯の一括 export は未対応。
+以下のツールは固定版 PoB2 ランタイムで動く。新規ビルドは `poe2_pob_create` で名前付きスロットに作り、編集後は既存の `poe2_pob_export` でコードを書き出す。レベル帯の一括 export（Phase C）は未対応。
 
 | ツール | 主な指定 |
 |---|---|
@@ -56,6 +56,24 @@ Muse の stdio サーバー設定例。最初の引数に続くパスをプロ�
 | `poe2_tree_lookup` | `query` にノード名の一部または ID を指定。固定データの版と出所、効果、隣接、属性選択可否を返す。 |
 
 [Windows デスクトップ版での照合結果](docs/phase-a-windows-verification-ja.md)
+
+### ツリー評価・最適化（v0.2.2 Phase B）
+
+既存スロットを変更せずに、固定版 PoB2 の通常パッシブ経路を実測比較・非同期探索する。`tree_info`・`eval_neighbors`・最適化ジョブは同一の決定的 multi-source BFS frontier（既定 `max_hops=4`、候補 0 件時は最寄り notable/keystone まで半径拡張し `radius_expanded: true`、ジュエルソケット・アセンション・武器セット専用ノードは候補除外）を共有する。
+
+| ツール | 主な指定と挙動 |
+|---|---|
+| `poe2_pob_tree_info` | `slot`、任意の `max_hops`（既定 4）・`exclude_nodes`。割当済みノード、分離予算、取得キーストーン、frontier を返す。 |
+| `poe2_pob_eval_neighbors` | `slot`、`objective`（`balanced` 既定 / `dps` / `ehp` / `act_run`）、`limit`（既定 20）、`max_hops`（既定 4）。経路全体を PoB2 で実評価して 1 ポイント当たり利得で順位付けし、元のスロットは変更しない。属性自動配分の予備計算も含めて実再計算は最大 40 回で打ち切る。 |
+| `poe2_pob_optimize_start` | `slot`、`objective`、`constraints`、`method`（`greedy` 既定 / `beam`）、`beam_width`（既定 5）、`max_evaluations`（既定 **1500**）、`max_seconds`（既定 **600**）、任意の `seed_tree`・`gear_template`・`config`。開始時にスロットをディープコピーして即時 `job_id` を返す。同時実行は 1 件のみ（2 件目は `job_already_running`）。 |
+| `poe2_pob_optimize_status` | `job_id`。`state`（`running` / `paused` / `done` / `cancelled` / `failed`）、`evaluated_count`、`cache_hits`、経過時間、現時点の最良 stats を返す。 |
+| `poe2_pob_optimize_result` | `job_id`。完了・取消後に `best_tree`、`stats`、`evaluated_count`、`optimality: "best_of_evaluated"`、探索中の副産物 `pareto[]`（最大 3、`pareto_note: "byproduct_of_search"`）を返す。ハード制約を満たす候補がない場合は `constraints_unsatisfiable` と最小不足候補・不足内訳を返す。反映は `poe2_pob_set_tree` で明示的に行う。 |
+| `poe2_pob_optimize_cancel` | `job_id`。次の評価境界で停止し、それまでの最良候補を `optimize_result` で取得可能にする。 |
+
+- **評価方式と上限**：Phase B では検証済みの Phase A フルリロード再計算（`evaluation_mode: "full_reload"`）を再利用する。in-place ツリー操作は未採用のため、仕様 §8-2 / §11-2 に従い既定予算を **1500 実評価 / 600 秒** としている（Bridge の自動再試行を含む実エンジン呼出回数を計上し、候補キャッシュは XML を保持しない軽量レコードで管理する）。
+- **優先制御と再現性**：実評価 1 回ごとにエンジンロックを解放して通常ツールを優先し、待機中はジョブを `paused` に遷移させる。キャッシュ・ビーム重複排除キーは「通常ノード集合＋確定済み `node_overrides`」で、属性割り当て違いを別ツリーとして扱う。探索途中はソフトペナルティと優先修復で進め、最終形のみハード制約（レベル帯前提の元素耐性・属性要求・Life/ES 目安・`require_nodes`）を適用する。
+
+[Windows デスクトップ版との近傍評価の照合](docs/phase-b-windows-verification-ja.md)
 
 例えば load 後に、次の引数で Boots の候補を比較できる。現在装備に指定 mod がなければ理由を返す。
 

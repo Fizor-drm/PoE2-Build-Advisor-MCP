@@ -37,6 +37,25 @@ class TreeOpPlan:
     nodes_cascade_removed: list[int]
 
 
+FRONTIER_TYPE_RANK: dict[str, int] = {
+    "keystone": 0,
+    "notable": 1,
+    "small": 2,
+    "travel_attribute": 2,
+}
+
+
+@dataclass(frozen=True)
+class FrontierCandidate:
+    node_id: int
+    name: str
+    node_type: str
+    path: tuple[int, ...]
+    path_cost: int
+    radius_expanded: bool
+    on_path_to: tuple[int, ...] = ()
+
+
 def _parse_int_csv(value: str | None) -> list[int]:
     if not value:
         return []
@@ -140,6 +159,155 @@ def _shortest_path(
                 return path
             queue.append(nxt)
     return None
+
+
+def deterministic_shortest_path(
+    sources: set[int],
+    target: int,
+    start_id: int,
+    index: GameIndex,
+    blocked: set[int] | None = None,
+) -> tuple[int, ...] | None:
+    """Return the lexicographically smallest shortest path of unallocated nodes to target."""
+    if target in sources:
+        return ()
+    forbidden = (blocked or set()) - sources
+    if target in forbidden:
+        return None
+    dist: dict[int, int] = {s: 0 for s in sources}
+    best_path: dict[int, tuple[int, ...]] = {s: () for s in sources}
+    current_level = sorted(sources)
+    while current_level:
+        next_level: dict[int, tuple[int, ...]] = {}
+        for u in current_level:
+            base_path = best_path[u]
+            for v in sorted(_neighbors(u, start_id, index, forbidden)):
+                if v in dist:
+                    continue
+                cand = base_path + (v,)
+                prev = next_level.get(v)
+                if prev is None or cand < prev:
+                    next_level[v] = cand
+        if not next_level:
+            break
+        if target in next_level:
+            return next_level[target]
+        next_d = len(next(iter(next_level.values())))
+        for v, path in next_level.items():
+            dist[v] = next_d
+            best_path[v] = path
+        current_level = sorted(next_level)
+    return None
+
+
+def compute_frontier(
+    *,
+    allocated_normal: set[int],
+    class_info: ClassInfo,
+    index: GameIndex,
+    max_hops: int = 4,
+    blocked_nodes: set[int] | None = None,
+    exclude_nodes: set[int] | None = None,
+) -> list[FrontierCandidate]:
+    """Unified deterministic multi-source BFS frontier for tree_info, eval_neighbors, and optimizer.
+
+    - Finds all unallocated normal notable / keystone nodes reachable within max_hops.
+    - If none exist within max_hops, expands radius to the nearest reachable notable / keystone
+      and marks those candidates with radius_expanded=True.
+    - Includes 1-hop adjacent small / travel_attribute nodes only if they lie on the shortest
+      path to a collected frontier notable / keystone.
+    - Never emits jewel_socket, mastery, ascendancy, class_start, weapon-set, or excluded nodes.
+    - Breaks equal-length shortest-path ties deterministically by lexicographically smallest path.
+    - Orders output by static priority: keystone -> notable -> on-path small, path_cost asc, node_id asc.
+    """
+    if max_hops < 1:
+        raise InputError(
+            "invalid_arguments",
+            f"max_hops must be >= 1 (got {max_hops}).",
+            "Pass a positive integer for max_hops.",
+        )
+
+    start_id = class_info.start_node_id
+    sources = set(allocated_normal) | {start_id}
+    forbidden = set(blocked_nodes or ()) | (set(exclude_nodes or ()) - sources)
+
+    dist: dict[int, int] = {s: 0 for s in sources}
+    best_path: dict[int, tuple[int, ...]] = {s: () for s in sources}
+    current_level = sorted(sources)
+
+    primary_targets: dict[int, tuple[tuple[int, ...], bool]] = {}
+    depth = 0
+    while current_level:
+        depth += 1
+        next_level: dict[int, tuple[int, ...]] = {}
+        for u in current_level:
+            base_path = best_path[u]
+            for v in sorted(_neighbors(u, start_id, index, forbidden)):
+                if v in dist:
+                    continue
+                cand_path = base_path + (v,)
+                prev = next_level.get(v)
+                if prev is None or cand_path < prev:
+                    next_level[v] = cand_path
+        if not next_level:
+            break
+
+        expanded = depth > max_hops
+        found_this_level = False
+        for v, path in next_level.items():
+            dist[v] = depth
+            best_path[v] = path
+            node = index.nodes.get(v)
+            if node is not None and node.node_type in ("notable", "keystone"):
+                primary_targets[v] = (path, expanded)
+                found_this_level = True
+
+        if depth >= max_hops and (primary_targets or found_this_level):
+            break
+        current_level = sorted(next_level)
+
+    if not primary_targets:
+        return []
+
+    candidates: list[FrontierCandidate] = []
+    on_path_small: dict[int, list[int]] = {}
+    on_path_expanded: dict[int, bool] = {}
+
+    for nid, (path, expanded) in primary_targets.items():
+        node = index.nodes[nid]
+        candidates.append(
+            FrontierCandidate(
+                node_id=nid,
+                name=node.name,
+                node_type=node.node_type,
+                path=path,
+                path_cost=len(path),
+                radius_expanded=expanded,
+            )
+        )
+        if len(path) > 1:
+            first_hop = path[0]
+            first_node = index.nodes.get(first_hop)
+            if first_node is not None and first_node.node_type in ("small", "travel_attribute"):
+                on_path_small.setdefault(first_hop, []).append(nid)
+                on_path_expanded[first_hop] = on_path_expanded.get(first_hop, False) or expanded
+
+    for nid, targets in on_path_small.items():
+        node = index.nodes[nid]
+        candidates.append(
+            FrontierCandidate(
+                node_id=nid,
+                name=node.name,
+                node_type=node.node_type,
+                path=(nid,),
+                path_cost=1,
+                radius_expanded=on_path_expanded[nid],
+                on_path_to=tuple(sorted(targets)),
+            )
+        )
+
+    candidates.sort(key=lambda c: (FRONTIER_TYPE_RANK.get(c.node_type, 3), c.path_cost, c.node_id))
+    return candidates
 
 
 def apply_tree_op(

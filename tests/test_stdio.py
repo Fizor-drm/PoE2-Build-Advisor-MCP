@@ -32,6 +32,12 @@ def test_structured_stdio_session():
                 "poe2_pob_set_config",
                 "poe2_pob_set_skills",
                 "poe2_pob_set_tree",
+                "poe2_pob_tree_info",
+                "poe2_pob_eval_neighbors",
+                "poe2_pob_optimize_start",
+                "poe2_pob_optimize_status",
+                "poe2_pob_optimize_result",
+                "poe2_pob_optimize_cancel",
             }
             assert all(tool.outputSchema for tool in tools)
             create_tool = next(tool for tool in tools if tool.name == "poe2_pob_create")
@@ -42,6 +48,16 @@ def test_structured_stdio_session():
             assert missing.structuredContent["error"] == "slot_not_loaded"
             missing_tree = await client.call_tool("poe2_pob_set_tree", {"slot": "empty", "nodes": []})
             assert missing_tree.structuredContent["error"] == "slot_not_loaded"
+            missing_info = await client.call_tool("poe2_pob_tree_info", {"slot": "empty"})
+            assert missing_info.structuredContent["error"] == "slot_not_loaded"
+            missing_neighbors = await client.call_tool("poe2_pob_eval_neighbors", {"slot": "empty"})
+            assert missing_neighbors.structuredContent["error"] == "slot_not_loaded"
+            missing_job = await client.call_tool("poe2_pob_optimize_status", {"job_id": "nonexistent"})
+            assert missing_job.structuredContent["error"] == "job_not_found"
+            missing_res = await client.call_tool("poe2_pob_optimize_result", {"job_id": "nonexistent"})
+            assert missing_res.structuredContent["error"] == "job_not_found"
+            missing_cancel = await client.call_tool("poe2_pob_optimize_cancel", {"job_id": "nonexistent"})
+            assert missing_cancel.structuredContent["error"] == "job_not_found"
             xml = '<PathOfBuilding2><Build><PlayerStat stat="Life" value="1234"/></Build></PathOfBuilding2>'
             loaded = await client.call_tool("poe2_pob_load", {"code": xml})
             assert loaded.structuredContent["ok"]
@@ -57,5 +73,37 @@ def test_structured_stdio_session():
                 )
                 assert created.structuredContent["ok"] is True
                 assert created.structuredContent["class"] == "Witch"
+                info = await client.call_tool("poe2_pob_tree_info", {"slot": "stdio_w"})
+                assert info.structuredContent["ok"] is True
+                assert info.structuredContent["tree_version"] == "0_5"
+                assert len(info.structuredContent["frontier"]) > 0
+                neighbors = await client.call_tool(
+                    "poe2_pob_eval_neighbors",
+                    {"slot": "stdio_w", "objective": "balanced", "limit": 5},
+                )
+                assert neighbors.structuredContent["ok"] is True
+                assert neighbors.structuredContent["ranking_mode"] == "absolute"
+                assert neighbors.structuredContent["evaluated_count"] <= 40
+                started = await client.call_tool(
+                    "poe2_pob_optimize_start",
+                    {
+                        "slot": "stdio_w",
+                        "method": "greedy",
+                        "max_evaluations": 3,
+                        "constraints": {"check_resistances": False, "check_attributes": False, "check_life_es": False},
+                    },
+                )
+                assert started.structuredContent["ok"] is True
+                assert started.structuredContent["evaluation_mode"] == "full_reload"
+                job_id = started.structuredContent["job_id"]
+                for _ in range(100):
+                    st = await client.call_tool("poe2_pob_optimize_status", {"job_id": job_id})
+                    if st.structuredContent["state"] in ("done", "cancelled", "failed"):
+                        break
+                    await asyncio.sleep(0.05)
+                res = await client.call_tool("poe2_pob_optimize_result", {"job_id": job_id})
+                assert res.structuredContent["ok"] is True
+                assert res.structuredContent["optimality"] == "best_of_evaluated"
+                assert res.structuredContent["pareto_note"] == "byproduct_of_search"
 
     asyncio.run(exercise())

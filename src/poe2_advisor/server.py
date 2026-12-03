@@ -1,5 +1,6 @@
 import asyncio
 import base64
+import copy
 import inspect
 import re
 import sys
@@ -23,24 +24,46 @@ from .advisor import (
     matches_kept,
 )
 from .audit import audit
-from .bridge import Bridge
+from .bridge import BackgroundLockCancelled, Bridge
 from .build import Build, active, parse_build
 from .builder import (
+    DEFAULT_BEAM_WIDTH,
+    DEFAULT_MAX_EVALUATIONS,
+    DEFAULT_MAX_HOPS,
+    DEFAULT_MAX_SECONDS,
+    EVALUATION_MODE,
+    MAX_EVAL_NEIGHBORS_RECALCS,
     AttrName,
     ClassInfo,
+    EvaluatedTree,
+    EvaluationBudgetExhausted,
+    EvaluationCancelled,
     GameIndex,
     GearTemplateName,
+    JobManager,
+    OptimizationJob,
+    OptimizeMethod,
+    SpecTreeState,
+    TreeEvaluator,
+    TreeObjective,
+    TreeRejectedError,
     apply_config_xml,
     apply_gear_xml,
     apply_quest_and_spirit_config,
     apply_skills_xml,
     apply_tree_op,
     apply_tree_xml,
+    build_constraint_spec,
     build_empty_xml,
+    compute_frontier,
+    default_campaign_penalty,
     ensure_pinned_enemy_level_xml,
+    evaluate_neighbors,
     extract_spec_state,
+    make_tree_cache_key,
     render_template_items,
     resolve_auto_overrides,
+    run_tree_optimization,
     select_level_band,
     serialize_xml,
     validate_node_overrides,
@@ -51,6 +74,7 @@ from .fetcher import fetch
 from .items import differences, normalize
 from .market import Filter, Objective, base_name, price_guard, search, weapon_category
 from .results import (
+    AllocatedNodeEntry,
     Applied,
     Audited,
     BudgetOverrides,
@@ -59,18 +83,34 @@ from .results import (
     Evaluated,
     Exported,
     Failure,
+    FrontierCandidateSummary,
     GearTemplateApplied,
+    KeystoneEntry,
     LevelUpdated,
     Loaded,
     MainSkillInfo,
     Measured,
+    NeighborCandidateResult,
+    NeighborsEvaluated,
     NodeOverrideEntry,
+    OptimizeCancelled,
+    OptimizeConstraintsInput,
+    OptimizedTree,
+    OptimizeResult,
+    OptimizeResultOutput,
+    OptimizeStarted,
+    OptimizeStatus,
+    OptimizeUnsatisfiable,
+    ParetoEntry,
+    PathSummaryEntry,
     PointBudget,
     PointBudgets,
     SkillGroupInput,
     SkillsUpdated,
+    SkippedNeighbor,
     SpiritSummary,
     ToolResult,
+    TreeInfoResult,
     TreeLookupResult,
     TreeNodeSummary,
     TreeUpdated,
@@ -79,6 +119,7 @@ from .runtime import COMMIT, runtime_dir, setup_cli
 from .settings import read_settings
 
 bridge = Bridge()
+jobs = JobManager()
 
 
 @asynccontextmanager
@@ -86,6 +127,7 @@ async def lifespan(_server):
     try:
         yield {}
     finally:
+        await jobs.shutdown()
         await bridge.close()
 
 
@@ -276,17 +318,29 @@ async def _recalc_candidate_locked(
     base_build: Build | None = None,
     extra_warnings: list[str] | None = None,
     pinned_enemy_level: int | None = None,
+    deadline: float | None = None,
+    max_attempts: int = 2,
 ) -> tuple[Build, dict]:
     if pinned_enemy_level is not None:
         candidate_xml = ensure_pinned_enemy_level_xml(candidate_xml, pinned_enemy_level)
-    raw = await bridge.recalc(candidate_xml, settings.calc_timeout)
+    if deadline is None and max_attempts == 2:
+        raw = await bridge.recalc(candidate_xml, settings.calc_timeout)
+    else:
+        raw = await bridge.recalc(
+            candidate_xml,
+            settings.calc_timeout,
+            max_attempts=max_attempts,
+            deadline=deadline,
+        )
     saved_xml = raw["xml"]
     if pinned_enemy_level is not None:
         saved_xml = ensure_pinned_enemy_level_xml(saved_xml, pinned_enemy_level)
-    calc = raw.get("calc") or {}
+    calc = dict(raw.get("calc") or {})
+    if "_attempts" in raw:
+        calc["_attempts"] = raw["_attempts"]
     new_build = parse_build(*decode(saved_xml))
     new_build.source = "pob_recalculated"
-    new_build.calc_meta = calc
+    new_build.calc_meta = {k: v for k, v in calc.items() if k != "_attempts"}
     if base_build is not None:
         _copy_builder_meta(new_build, base_build)
     if pinned_enemy_level is not None:
@@ -1339,6 +1393,1007 @@ async def poe2_pob_set_tree(
             )
         except InputError as exc:
             return ToolResult[TreeUpdated](failure(exc))
+
+
+def _point_budgets_for_state(
+    build: Build, state: SpecTreeState, index: GameIndex
+) -> PointBudgets:
+    if build.calc_meta and build.calc_meta.get("counts"):
+        return _point_budgets_from_calc(build, build.calc_meta, index)
+    ws1 = len(state.weapon_set_1)
+    ws2 = len(state.weapon_set_2)
+    normal_used = len(state.normal_nodes) + max(ws1, ws2)
+    asc_used = sum(
+        1
+        for nid in state.preserved_non_normal
+        if (n := index.nodes.get(nid)) is not None and n.ascendancy_name is not None
+    )
+    raw = index.compute_budgets(
+        level=build.level or 1,
+        passive_used=normal_used,
+        asc_used=asc_used,
+        ws1_used=ws1,
+        ws2_used=ws2,
+        act=build.act,
+        bonus_points=build.bonus_points,
+        extra_points=int(build.calc_meta.get("extra_points") or 0),
+        extra_weapon_set_points=int(build.calc_meta.get("extra_weapon_set_points") or 0),
+    )
+    return PointBudgets(
+        passive=PointBudget(**raw["passive"]),
+        ascendancy=PointBudget(**raw["ascendancy"]),
+        weapon_set=PointBudget(**raw["weapon_set"]),
+    )
+
+
+def _resolved_overrides_for_build(
+    build: Build, state: SpecTreeState, index: GameIndex
+) -> dict[int, tuple[AttrName, bool]]:
+    resolved: dict[int, tuple[AttrName, bool]] = {}
+    for nid in sorted(state.normal_nodes):
+        node = index.nodes.get(nid)
+        if node is None or not node.attribute_choice:
+            continue
+        if nid in build.resolved_overrides:
+            attr, is_auto = build.resolved_overrides[nid]
+            resolved[nid] = (attr, is_auto)  # type: ignore[assignment]
+        elif nid in state.existing_overrides:
+            resolved[nid] = (state.existing_overrides[nid], False)
+    return resolved
+
+
+def _manual_overrides_for_build(
+    build: Build,
+    state: SpecTreeState,
+    allowed_nodes: set[int],
+    index: GameIndex,
+) -> dict[int, AttrName]:
+    manual: dict[int, AttrName] = {
+        nid: attr  # type: ignore[misc]
+        for nid, attr in build.manual_overrides.items()
+        if nid in allowed_nodes and nid in index.nodes and index.nodes[nid].attribute_choice
+    }
+    for nid, attr in state.existing_overrides.items():
+        if (
+            nid in allowed_nodes
+            and nid not in manual
+            and nid not in build.resolved_overrides
+            and nid in index.nodes
+            and index.nodes[nid].attribute_choice
+        ):
+            manual[nid] = attr
+    return manual
+
+
+def _validate_node_id_list(
+    node_ids: list[int] | None,
+    *,
+    class_info: ClassInfo,
+    index: GameIndex,
+    blocked_nodes: set[int],
+    field_name: str,
+) -> set[int]:
+    validated: set[int] = set()
+    for nid in node_ids or ():
+        node = index.nodes.get(nid)
+        if node is None:
+            raise InputError(
+                "unknown_node_id",
+                f"Passive node ID {nid} in {field_name} does not exist in tree version {index.tree_version}.",
+                "Use poe2_tree_lookup to find valid node IDs.",
+            )
+        if nid != class_info.start_node_id and not node.is_normal_passive:
+            raise InputError(
+                "unknown_node_id",
+                f"Node {nid} ({node.name}) in {field_name} is not a normal passive node.",
+                "Specify normal passive node IDs only.",
+            )
+        if nid in blocked_nodes:
+            raise InputError(
+                "unknown_node_id",
+                f"Node {nid} ({node.name}) in {field_name} belongs to a weapon-set passive subgraph.",
+                "Specify normal passive node IDs outside weapon sets.",
+            )
+        if nid != class_info.start_node_id:
+            validated.add(nid)
+    return validated
+
+
+def _format_overrides_out(overrides: dict[int, tuple[AttrName, bool]]) -> dict[str, NodeOverrideEntry]:
+    return {
+        str(nid): NodeOverrideEntry(attr=attr, auto=is_auto)
+        for nid, (attr, is_auto) in sorted(overrides.items())
+    }
+
+
+def _path_summary_entries(node_ids: tuple[int, ...], index: GameIndex) -> list[PathSummaryEntry]:
+    entries: list[PathSummaryEntry] = []
+    for nid in node_ids:
+        node = index.nodes.get(nid)
+        if node is not None:
+            entries.append(PathSummaryEntry(node_id=nid, name=node.name, type=node.node_type))
+    return entries
+
+
+@mcp.tool()
+async def poe2_pob_tree_info(
+    slot: str = "main",
+    max_hops: int = DEFAULT_MAX_HOPS,
+    exclude_nodes: list[int] | None = None,
+) -> ToolResult[TreeInfoResult]:
+    """Inspect allocated normal passives, separated budgets, keystones, and the unified BFS frontier."""
+    if max_hops < 1 or max_hops > 20:
+        return ToolResult[TreeInfoResult](
+            failure(
+                InputError(
+                    "invalid_arguments",
+                    f"max_hops must be between 1 and 20 (got {max_hops}).",
+                    "Pass an integer between 1 and 20.",
+                )
+            )
+        )
+    async with bridge.lock:
+        build = slots.get(slot)
+        if build is None:
+            return ToolResult[TreeInfoResult](missing(slot))
+        try:
+            idx = await _get_index_locked()
+            snapshot = copy.deepcopy(build)
+        except InputError as exc:
+            return ToolResult[TreeInfoResult](failure(exc))
+
+    try:
+        root = parse_xml(snapshot.xml)
+        spec_el = active(root, "Tree", "Spec", "activeSpec", [])
+        if spec_el is None:
+            raise InputError(
+                "tree_data_version_mismatch",
+                "Build has no active passive tree Spec.",
+                "Recreate the build with poe2_pob_create or load a full PoB2 export.",
+            )
+        idx.check_tree_version(spec_el.get("treeVersion"))
+        cls_info = _resolve_build_class(root, snapshot, idx)
+        state = extract_spec_state(spec_el, cls_info, idx)
+        weapon_set_blocked = state.weapon_set_1 | state.weapon_set_2
+        excluded = _validate_node_id_list(
+            exclude_nodes,
+            class_info=cls_info,
+            index=idx,
+            blocked_nodes=weapon_set_blocked,
+            field_name="exclude_nodes",
+        )
+        resolved = _resolved_overrides_for_build(snapshot, state, idx)
+        budgets = _point_budgets_for_state(snapshot, state, idx)
+        frontier = compute_frontier(
+            allocated_normal=state.normal_nodes,
+            class_info=cls_info,
+            index=idx,
+            max_hops=max_hops,
+            blocked_nodes=weapon_set_blocked,
+            exclude_nodes=excluded,
+        )
+
+        allocated_entries: list[AllocatedNodeEntry] = []
+        keystones_entries: list[KeystoneEntry] = []
+        for nid in sorted(state.normal_nodes):
+            node = idx.nodes[nid]
+            ov = resolved.get(nid)
+            allocated_entries.append(
+                AllocatedNodeEntry(
+                    id=nid,
+                    name=node.name,
+                    type=node.node_type,
+                    override=NodeOverrideEntry(attr=ov[0], auto=ov[1]) if ov is not None else None,
+                )
+            )
+            if node.node_type == "keystone":
+                keystones_entries.append(KeystoneEntry(id=nid, name=node.name))
+
+        frontier_out = [
+            FrontierCandidateSummary(
+                node_id=c.node_id,
+                name=c.name,
+                type=c.node_type,
+                stats=list(idx.nodes[c.node_id].stats),
+                path=list(c.path),
+                path_cost=c.path_cost,
+                radius_expanded=c.radius_expanded,
+                on_path_to=list(c.on_path_to),
+            )
+            for c in frontier
+        ]
+        return ToolResult[TreeInfoResult](
+            TreeInfoResult(
+                **metadata(snapshot.source),
+                slot=slot,
+                tree_version=idx.tree_version,
+                max_hops=max_hops,
+                radius_expanded=any(c.radius_expanded for c in frontier),
+                points=budgets,
+                allocated=allocated_entries,
+                node_overrides=_format_overrides_out(resolved),
+                keystones_allocated=keystones_entries,
+                frontier=frontier_out,
+                warnings=list(snapshot.warnings),
+            )
+        )
+    except InputError as exc:
+        return ToolResult[TreeInfoResult](failure(exc))
+
+
+@mcp.tool()
+async def poe2_pob_eval_neighbors(
+    slot: str = "main",
+    objective: TreeObjective = "balanced",
+    limit: int = 20,
+    max_hops: int = DEFAULT_MAX_HOPS,
+    exclude_nodes: list[int] | None = None,
+    within_budget_only: bool = False,
+) -> ToolResult[NeighborsEvaluated]:
+    """Evaluate frontier paths via PoB2 recalculation (max 40 real recalcs), normalized per point, without mutating slot."""
+    if limit < 1 or limit > MAX_EVAL_NEIGHBORS_RECALCS:
+        return ToolResult[NeighborsEvaluated](
+            failure(
+                InputError(
+                    "invalid_arguments",
+                    f"limit must be between 1 and {MAX_EVAL_NEIGHBORS_RECALCS} (got {limit}).",
+                    f"Pass an integer between 1 and {MAX_EVAL_NEIGHBORS_RECALCS}.",
+                )
+            )
+        )
+    if max_hops < 1 or max_hops > 20:
+        return ToolResult[NeighborsEvaluated](
+            failure(
+                InputError(
+                    "invalid_arguments",
+                    f"max_hops must be between 1 and 20 (got {max_hops}).",
+                    "Pass an integer between 1 and 20.",
+                )
+            )
+        )
+
+    async with bridge.lock:
+        build = slots.get(slot)
+        if build is None:
+            return ToolResult[NeighborsEvaluated](missing(slot))
+        try:
+            idx = await _get_index_locked()
+            snapshot = copy.deepcopy(build)
+        except InputError as exc:
+            return ToolResult[NeighborsEvaluated](failure(exc))
+
+    try:
+        root = parse_xml(snapshot.xml)
+        spec_el = active(root, "Tree", "Spec", "activeSpec", [])
+        if spec_el is None:
+            raise InputError(
+                "tree_data_version_mismatch",
+                "Build has no active passive tree Spec.",
+                "Recreate the build with poe2_pob_create or load a full PoB2 export.",
+            )
+        idx.check_tree_version(spec_el.get("treeVersion"))
+        cls_info = _resolve_build_class(root, snapshot, idx)
+        state = extract_spec_state(spec_el, cls_info, idx)
+        weapon_set_blocked = state.weapon_set_1 | state.weapon_set_2
+        excluded = _validate_node_id_list(
+            exclude_nodes,
+            class_info=cls_info,
+            index=idx,
+            blocked_nodes=weapon_set_blocked,
+            field_name="exclude_nodes",
+        )
+        manual_map = _manual_overrides_for_build(snapshot, state, state.normal_nodes, idx)
+        pinned_lvl = snapshot.requested_enemy_level if snapshot.enemy_level_pinned else None
+
+        async def _recalc_one(
+            candidate_xml: str, deadline: float | None, max_attempts: int
+        ) -> tuple[Build, dict[str, Any]]:
+            await asyncio.sleep(0)
+            async with bridge.lock:
+                return await _recalc_candidate_locked(
+                    candidate_xml,
+                    idx,
+                    base_build=snapshot,
+                    pinned_enemy_level=pinned_lvl,
+                    deadline=deadline,
+                    max_attempts=max_attempts,
+                )
+
+        evaluator = TreeEvaluator(
+            base_xml=snapshot.xml,
+            class_info=cls_info,
+            spec_state=state,
+            index=idx,
+            recalc_fn=_recalc_one,
+            max_evaluations=MAX_EVAL_NEIGHBORS_RECALCS,
+        )
+
+        # Establish live PoB2 baseline; reuse cached recalc if already freshly recalculated.
+        if snapshot.source == "pob_recalculated" and snapshot.calc_meta:
+            base_overrides = _resolved_overrides_for_build(snapshot, state, idx)
+            base_ev = EvaluatedTree.from_build(
+                normal_nodes=frozenset(state.normal_nodes),
+                overrides=base_overrides,
+                cache_key=make_tree_cache_key(state.normal_nodes, base_overrides),
+                build=snapshot,
+                calc=snapshot.calc_meta,
+            )
+            evaluator.seed_cache(base_ev)
+        else:
+            try:
+                base_ev = await evaluator.evaluate(state.normal_nodes, manual_map)
+            except (EvaluationBudgetExhausted, TreeRejectedError) as exc:
+                raise InputError(
+                    "pob_calc_failed",
+                    f"Could not evaluate baseline tree: {exc}",
+                    "Check build validity and retry.",
+                ) from exc
+
+        budgets = _point_budgets_from_calc(snapshot, base_ev.calc, idx)
+        outcome = await evaluate_neighbors(
+            baseline=base_ev,
+            baseline_normal=set(state.normal_nodes),
+            manual_overrides=manual_map,
+            class_info=cls_info,
+            spec_state=state,
+            index=idx,
+            evaluator=evaluator,
+            objective=objective,
+            limit=limit,
+            max_hops=max_hops,
+            exclude_nodes=excluded,
+            passive_available=budgets.passive.available,
+            within_budget_only=within_budget_only,
+        )
+
+        cands_out = [
+            NeighborCandidateResult(
+                node_id=item.candidate.node_id,
+                name=item.candidate.name,
+                type=item.candidate.node_type,
+                stats=list(idx.nodes[item.candidate.node_id].stats),
+                path=list(item.candidate.path),
+                path_cost=item.candidate.path_cost,
+                radius_expanded=item.candidate.radius_expanded,
+                within_budget=item.within_budget,
+                gain=item.gain_result.gain,
+                gain_per_point=item.gain_result.gain_per_point,
+                full_dps_delta=item.deltas["full_dps_delta"],
+                total_ehp_delta=item.deltas["total_ehp_delta"],
+                life_delta=item.deltas["life_delta"],
+                es_delta=item.deltas["es_delta"],
+                mana_delta=item.deltas["mana_delta"],
+                movement_speed_delta=item.deltas["movement_speed_delta"],
+                spirit_unreserved_delta=item.deltas["spirit_unreserved_delta"],
+                resistance_deltas=item.deltas["resistance_deltas"],
+                max_hit_deltas=item.deltas["max_hit_deltas"],
+                node_overrides=_format_overrides_out(item.evaluated.overrides),
+                breaks=item.deltas["breaks"],
+            )
+            for item in outcome.candidates
+        ]
+        skipped_out = [
+            SkippedNeighbor(
+                node_id=s.candidate.node_id,
+                name=s.candidate.name,
+                path=list(s.candidate.path),
+                path_cost=s.candidate.path_cost,
+                reason=s.reason,
+            )
+            for s in outcome.skipped
+        ]
+        all_warnings = list(dict.fromkeys(list(base_ev.warnings) + outcome.warnings))
+        return ToolResult[NeighborsEvaluated](
+            NeighborsEvaluated(
+                **metadata("pob_recalculated"),
+                slot=slot,
+                objective=objective,
+                ranking_mode=outcome.ranking_mode,
+                baseline={
+                    "full_dps": base_ev.stats.full_dps,
+                    "total_ehp": base_ev.stats.total_ehp,
+                    "movement_speed": base_ev.stats.movement_speed,
+                    "life": base_ev.stats.life,
+                    "energy_shield": base_ev.stats.energy_shield,
+                },
+                points=budgets,
+                max_hops=max_hops,
+                radius_expanded=outcome.radius_expanded,
+                evaluated_count=outcome.evaluated_count,
+                cache_hits=outcome.cache_hits,
+                candidates_evaluated=outcome.candidates_evaluated,
+                truncated_count=outcome.truncated_count,
+                max_recalcs=MAX_EVAL_NEIGHBORS_RECALCS,
+                candidates=cands_out,
+                skipped=skipped_out,
+                warnings=all_warnings,
+            )
+        )
+    except InputError as exc:
+        return ToolResult[NeighborsEvaluated](failure(exc))
+
+
+@mcp.tool()
+async def poe2_pob_optimize_start(
+    slot: str = "main",
+    objective: TreeObjective = "balanced",
+    constraints: OptimizeConstraintsInput | None = None,
+    method: OptimizeMethod = "greedy",
+    beam_width: int = DEFAULT_BEAM_WIDTH,
+    max_evaluations: int = DEFAULT_MAX_EVALUATIONS,
+    max_seconds: float = DEFAULT_MAX_SECONDS,
+    max_hops: int = DEFAULT_MAX_HOPS,
+    include_keystone_branch: bool = True,
+    seed_tree: list[int] | None = None,
+    seed_overrides: dict[str, Literal["str", "dex", "int"]] | None = None,
+    gear_template: GearTemplateName | None = None,
+    weapon_type: str | None = None,
+    level_band: int | None = None,
+    config: dict[str, Any] | None = None,
+) -> ToolResult[OptimizeStarted]:
+    """Start an asynchronous read-only passive tree optimization job (1 concurrent job, full-reload default 1500/600s)."""
+    if beam_width < 1 or beam_width > 20:
+        return ToolResult[OptimizeStarted](
+            failure(InputError("invalid_arguments", f"beam_width must be 1..20 (got {beam_width}).", "Use 1..20."))
+        )
+    if method == "beam" and beam_width < 2 and include_keystone_branch:
+        return ToolResult[OptimizeStarted](
+            failure(
+                InputError(
+                    "invalid_arguments",
+                    "beam search with include_keystone_branch=true requires beam_width >= 2.",
+                    "Pass beam_width >= 2 or set include_keystone_branch=false.",
+                )
+            )
+        )
+    if max_evaluations < 1 or max_evaluations > 3000:
+        return ToolResult[OptimizeStarted](
+            failure(
+                InputError(
+                    "invalid_arguments",
+                    f"max_evaluations must be 1..3000 (got {max_evaluations}).",
+                    f"Default for full_reload mode is {DEFAULT_MAX_EVALUATIONS}.",
+                )
+            )
+        )
+    if max_seconds <= 0 or max_seconds > 3600:
+        return ToolResult[OptimizeStarted](
+            failure(
+                InputError(
+                    "invalid_arguments",
+                    f"max_seconds must be > 0 and <= 3600 (got {max_seconds}).",
+                    f"Default is {DEFAULT_MAX_SECONDS}.",
+                )
+            )
+        )
+    if max_hops < 1 or max_hops > 20:
+        return ToolResult[OptimizeStarted](
+            failure(InputError("invalid_arguments", f"max_hops must be 1..20 (got {max_hops}).", "Use 1..20."))
+        )
+
+    try:
+        jobs.ensure_no_active_job()
+        build = slots.get(slot)
+        if build is None:
+            return ToolResult[OptimizeStarted](missing(slot))
+        idx = await _get_index()
+        # Re-check after potential await in _get_index() and snapshot synchronously without holding bridge.lock.
+        jobs.ensure_no_active_job()
+        build = slots.get(slot)
+        if build is None:
+            return ToolResult[OptimizeStarted](missing(slot))
+        snapshot = copy.deepcopy(build)
+        root = parse_xml(snapshot.xml)
+        header = root.find("Build")
+        if header is not None and not header.get("targetVersion"):
+            header.set("targetVersion", idx.target_version)
+        spec_el = active(root, "Tree", "Spec", "activeSpec", [])
+        if spec_el is None:
+            raise InputError(
+                "tree_data_version_mismatch",
+                "Build has no active passive tree Spec.",
+                "Recreate the build with poe2_pob_create or load a full PoB2 export.",
+            )
+        idx.check_tree_version(spec_el.get("treeVersion"))
+        cls_info = _resolve_build_class(root, snapshot, idx)
+        state = extract_spec_state(spec_el, cls_info, idx)
+        weapon_set_blocked = state.weapon_set_1 | state.weapon_set_2
+        weapon_set_used = max(len(state.weapon_set_1), len(state.weapon_set_2))
+
+        # Validate constraints & node lists synchronously before spawning the job.
+        raw_constraints = (
+            constraints.model_dump()
+            if isinstance(constraints, OptimizeConstraintsInput)
+            else (dict(constraints) if isinstance(constraints, dict) else None)
+        )
+        validated_excl: set[int] = set()
+        if raw_constraints:
+            validated_excl = _validate_node_id_list(
+                raw_constraints.get("exclude_nodes"),
+                class_info=cls_info,
+                index=idx,
+                blocked_nodes=weapon_set_blocked,
+                field_name="constraints.exclude_nodes",
+            )
+            validated_req = _validate_node_id_list(
+                raw_constraints.get("require_nodes"),
+                class_info=cls_info,
+                index=idx,
+                blocked_nodes=weapon_set_blocked,
+                field_name="constraints.require_nodes",
+            )
+            overlap = sorted(validated_excl & validated_req)
+            if overlap:
+                raise InputError(
+                    "invalid_constraints",
+                    f"Nodes cannot be in both exclude_nodes and require_nodes: {overlap}.",
+                    "Remove overlapping node IDs from exclude_nodes or require_nodes.",
+                )
+            raw_constraints["exclude_nodes"] = sorted(validated_excl)
+            raw_constraints["require_nodes"] = sorted(validated_req)
+
+        # Validate optional seed_tree & seed_overrides.
+        if seed_tree is not None:
+            plan = apply_tree_op(
+                current_normal=state.normal_nodes,
+                target_nodes=seed_tree,
+                mode="replace",
+                cascade=False,
+                class_info=cls_info,
+                index=idx,
+                blocked_nodes=weapon_set_blocked,
+            )
+            seed_normal = set(plan.normal_nodes)
+        else:
+            seed_normal = set(state.normal_nodes)
+
+        # Reject seed trees (current slot or explicit seed_tree) that already allocate excluded nodes.
+        seed_excl_overlap = sorted(seed_normal & validated_excl)
+        if seed_excl_overlap:
+            raise InputError(
+                "invalid_constraints",
+                f"Seed tree already allocates excluded node(s): {seed_excl_overlap}.",
+                "Remove those node IDs from exclude_nodes or pass a seed_tree without them.",
+            )
+
+        # Only enforce passive budget synchronously when extra_points is already measured by PoB2;
+        # freshly imported builds defer budget check until after live seed recalculation.
+        has_measured_calc = snapshot.source == "pob_recalculated" and bool(snapshot.calc_meta)
+        if has_measured_calc:
+            extra_pts = int(snapshot.calc_meta.get("extra_points") or 0)
+            quest_pts = idx.quest_points_for(snapshot.level or 1, snapshot.act)
+            effective_bonus = snapshot.bonus_points if snapshot.bonus_points is not None else quest_pts
+            passive_available = max(0, (snapshot.level or 1) - 1) + effective_bonus + extra_pts
+            if len(seed_normal) + weapon_set_used > passive_available:
+                raise InputError(
+                    "points_over_budget",
+                    f"Seed tree requires {len(seed_normal) + weapon_set_used} normal passive points, "
+                    f"exceeding budget {passive_available}.",
+                    "Reduce seed_tree nodes or increase level/act/bonus_points.",
+                    context="optimize_start",
+                )
+
+        if seed_overrides is not None:
+            manual_map = validate_node_overrides(seed_overrides, seed_normal, idx)
+        elif seed_tree is not None:
+            manual_map = {
+                nid: attr
+                for nid, attr in _manual_overrides_for_build(snapshot, state, seed_normal, idx).items()
+            }
+        else:
+            manual_map = _manual_overrides_for_build(snapshot, state, seed_normal, idx)
+
+        # Apply optional job-only gear_template / config overrides to snapshot XML only.
+        job_warnings: list[str] = []
+        applied_gear_map: dict[str, str] = {}
+        effective_gear_template = snapshot.gear_template
+        if gear_template is not None:
+            band = select_level_band(snapshot.level or 1, level_band) if gear_template != "none" else None
+            eff_weapon = weapon_type or snapshot.weapon_type
+            gear_items, resolved_weapon, resolved_band = render_template_items(
+                gear_template, eff_weapon, band or 10, class_name=cls_info.name
+            )
+            applied_gear_map = apply_gear_xml(root, gear_items)
+            snapshot.gear_template = gear_template
+            snapshot.weapon_type = resolved_weapon
+            snapshot.level_band = resolved_band
+            effective_gear_template = gear_template
+            if gear_template == "none":
+                job_warnings.append(
+                    "gear_template is 'none': stats are reference-only without equipment."
+                )
+
+        pinned = snapshot.enemy_level_pinned
+        req_enemy_lvl = snapshot.requested_enemy_level
+        if config:
+            pinned, req_enemy_lvl, cfg_warnings = apply_config_xml(
+                root, config, idx, currently_pinned=snapshot.enemy_level_pinned
+            )
+            snapshot.enemy_level_pinned = pinned
+            snapshot.requested_enemy_level = req_enemy_lvl
+            job_warnings.extend(cfg_warnings)
+
+        # Write level/act-band resistancePenalty onto the job XML if check_resistances is active
+        # and neither explicit min_elemental_res nor explicit Config resistancePenalty is set,
+        # so PoB2 itself computes exact resistances (including non-linear modifiers like % less res).
+        res_penalty_patched = False
+        check_res_enabled = bool((raw_constraints or {}).get("check_resistances", True))
+        explicit_min_res = (raw_constraints or {}).get("min_elemental_res") is not None
+        cfg_set_el = active(root, "Config", "ConfigSet", "activeConfigSet", [])
+        has_explicit_res_pen = cfg_set_el is not None and any(
+            el.get("name") == "resistancePenalty" for el in cfg_set_el.findall("Input")
+        )
+        if check_res_enabled and not explicit_min_res and not has_explicit_res_pen:
+            assumed_pen = int(default_campaign_penalty(snapshot.level, snapshot.act))
+            if assumed_pen != -60:
+                apply_config_xml(
+                    root,
+                    {"resistance_penalty": assumed_pen},
+                    idx,
+                    currently_pinned=pinned,
+                )
+                res_penalty_patched = True
+
+        snapshot_base_xml = serialize_xml(root)
+        pinned_lvl = req_enemy_lvl if pinned else None
+        needs_seed_recalc = bool(
+            seed_tree is not None
+            or seed_overrides is not None
+            or gear_template is not None
+            or config
+            or res_penalty_patched
+            or not has_measured_calc
+        )
+        # Drop large raw XML / equipped_text from snapshot metadata holder now that snapshot_base_xml is serialized.
+        snapshot_meta = copy.copy(snapshot)
+        snapshot_meta.xml = ""
+        snapshot_meta.equipped_text = {}
+
+        job_id = jobs.new_job_id()
+        job = OptimizationJob(
+            job_id=job_id,
+            slot=slot,
+            method=method,
+            objective=objective,
+            beam_width=beam_width,
+            max_evaluations=max_evaluations,
+            max_seconds=max_seconds,
+            max_hops=max_hops,
+            gear_template=effective_gear_template,
+            warnings=list(dict.fromkeys(list(snapshot.warnings) + job_warnings)),
+        )
+        # Keep lightweight snapshot metadata needed to format points/config on optimize_result.
+        job._snapshot_meta = snapshot_meta  # type: ignore[attr-defined]
+
+        async def _job_coro():
+            gear_verified = not bool(applied_gear_map)
+
+            async def _recalc_bg(
+                candidate_xml: str, deadline: float | None, max_attempts: int
+            ) -> tuple[Build, dict[str, Any]]:
+                nonlocal gear_verified
+                await asyncio.sleep(0)
+                if job.cancel_requested:
+                    raise EvaluationCancelled()
+                eff_deadline = deadline if deadline is not None else evaluator.deadline
+                try:
+                    async with bridge.background_lock(
+                        on_pause=job.mark_paused,
+                        on_resume=job.mark_resumed,
+                        cancel_event=job.cancel_event,
+                        deadline=eff_deadline,
+                    ):
+                        if job.cancel_requested:
+                            raise EvaluationCancelled()
+                        new_b, calc = await _recalc_candidate_locked(
+                            candidate_xml,
+                            idx,
+                            base_build=snapshot_meta,
+                            pinned_enemy_level=pinned_lvl,
+                            deadline=eff_deadline,
+                            max_attempts=max_attempts,
+                        )
+                        if not gear_verified:
+                            verify_gear_template_applied(new_b.equipped_text, applied_gear_map)
+                            gear_verified = True
+                        _enrich_config_summary(new_b, calc, idx)
+                        return new_b, calc
+                except BackgroundLockCancelled:
+                    raise EvaluationCancelled() from None
+                except TimeoutError:
+                    raise EvaluationBudgetExhausted("max_seconds") from None
+
+            evaluator = TreeEvaluator(
+                base_xml=snapshot_base_xml,
+                class_info=cls_info,
+                spec_state=state,
+                index=idx,
+                recalc_fn=_recalc_bg,
+                max_evaluations=max_evaluations,
+                max_seconds=max_seconds,
+                cancel_check=lambda: job.cancel_requested,
+            )
+
+            if needs_seed_recalc:
+                try:
+                    seed_ev = await evaluator.evaluate(seed_normal, manual_map)
+                except EvaluationCancelled:
+                    job.evaluated_count = evaluator.real_evaluations
+                    job.cache_hits = evaluator.cache_hits
+                    job.error = InputError(
+                        "job_cancelled",
+                        "Optimization job was cancelled before the seed tree completed evaluation.",
+                        "Start a new optimization job.",
+                    )
+                    raise asyncio.CancelledError() from None
+                except EvaluationBudgetExhausted as exc:
+                    job.evaluated_count = evaluator.real_evaluations
+                    job.cache_hits = evaluator.cache_hits
+                    raise InputError(
+                        "seed_evaluation_incomplete",
+                        f"Seed tree evaluation did not complete before {exc.reason} limit; no verified tree was produced.",
+                        "Increase max_evaluations or max_seconds so the seed tree can complete evaluation.",
+                    ) from exc
+                except TreeRejectedError as exc:
+                    job.evaluated_count = evaluator.real_evaluations
+                    job.cache_hits = evaluator.cache_hits
+                    raise InputError(
+                        exc.reason,
+                        f"Could not evaluate seed tree: {exc.detail}",
+                        "Check seed tree validity and retry.",
+                    ) from exc
+            else:
+                base_overrides = _resolved_overrides_for_build(snapshot, state, idx)
+                seed_ev = EvaluatedTree.from_build(
+                    normal_nodes=frozenset(seed_normal),
+                    overrides=base_overrides,
+                    cache_key=make_tree_cache_key(seed_normal, base_overrides),
+                    build=snapshot,
+                    calc=snapshot.calc_meta,
+                )
+                evaluator.seed_cache(seed_ev)
+
+            budgets = _point_budgets_from_calc(snapshot_meta, seed_ev.calc, idx)
+            if budgets.passive.used > budgets.passive.available:
+                job.evaluated_count = evaluator.real_evaluations
+                job.cache_hits = evaluator.cache_hits
+                raise InputError(
+                    "points_over_budget",
+                    f"Seed tree uses {budgets.passive.used} normal passive points, "
+                    f"exceeding measured budget {budgets.passive.available}.",
+                    "Reduce seed_tree nodes or increase level/act/bonus_points.",
+                    context="optimize_start",
+                )
+            constraint_spec = build_constraint_spec(
+                raw_constraints,
+                level=snapshot_meta.level,
+                act=snapshot_meta.act,
+                settings=settings,
+            )
+            return await run_tree_optimization(
+                seed_evaluated=seed_ev,
+                manual_overrides=manual_map,
+                class_info=cls_info,
+                spec_state=state,
+                index=idx,
+                evaluator=evaluator,
+                constraint_spec=constraint_spec,
+                objective=objective,
+                method=method,
+                beam_width=beam_width,
+                max_hops=max_hops,
+                passive_available=budgets.passive.available,
+                include_keystone_branch=include_keystone_branch,
+                on_progress=job.record_progress,
+            )
+
+        jobs.start(job, _job_coro())
+        return ToolResult[OptimizeStarted](
+            OptimizeStarted(
+                **metadata("pob_recalculated"),
+                slot=slot,
+                job_id=job.job_id,
+                state=job.state,
+                method=method,
+                objective=objective,
+                beam_width=beam_width,
+                max_evaluations=max_evaluations,
+                max_seconds=max_seconds,
+                max_hops=max_hops,
+                evaluation_mode=EVALUATION_MODE,
+                warnings=list(job.warnings),
+            )
+        )
+    except InputError as exc:
+        return ToolResult[OptimizeStarted](failure(exc))
+
+
+@mcp.tool()
+def poe2_pob_optimize_status(job_id: str) -> ToolResult[OptimizeStatus]:
+    """Check progress, state (running/paused/done/cancelled/failed), and current best stats of an optimization job."""
+    try:
+        job = jobs.get(job_id)
+    except InputError as exc:
+        return ToolResult[OptimizeStatus](failure(exc))
+
+    return ToolResult[OptimizeStatus](
+        OptimizeStatus(
+            **metadata("pob_recalculated"),
+            slot=job.slot,
+            job_id=job.job_id,
+            state=job.state,
+            evaluated_count=job.evaluated_count,
+            cache_hits=job.cache_hits,
+            max_evaluations=job.max_evaluations,
+            max_seconds=job.max_seconds,
+            elapsed_seconds=round(job.elapsed_seconds(), 4),
+            method=job.method,
+            objective=job.objective,
+            evaluation_mode=job.evaluation_mode,
+            best_stats=job.best_stats,
+            best_hard_satisfied=job.best_hard_satisfied,
+            error=job.error.code if job.error is not None else None,
+            warnings=list(job.warnings),
+        )
+    )
+
+
+@mcp.tool()
+async def poe2_pob_optimize_result(job_id: str) -> OptimizeResultOutput:
+    """Retrieve the completed or cancelled optimization result without mutating any build slot."""
+    try:
+        job = jobs.get(job_id)
+    except InputError as exc:
+        return OptimizeResultOutput(failure(exc))
+
+    if job.is_active:
+        return OptimizeResultOutput(
+            failure(
+                InputError(
+                    "job_not_finished",
+                    f"Optimization job {job_id!r} is still {job.state} ({job.evaluated_count}/{job.max_evaluations} evaluated).",
+                    "Poll poe2_pob_optimize_status until state is done or cancelled.",
+                )
+            )
+        )
+    if job.state == "failed":
+        return OptimizeResultOutput(
+            failure(
+                job.error
+                or InputError("pob_calc_failed", "Optimization job failed.", "Check build and retry.")
+            )
+        )
+    if job.outcome is None:
+        return OptimizeResultOutput(
+            failure(
+                job.error
+                or InputError(
+                    "job_cancelled",
+                    f"Optimization job {job_id!r} terminated before producing any verified tree.",
+                    "Start a new optimization job.",
+                )
+            )
+        )
+
+    try:
+        idx = await _get_index()
+    except InputError as exc:
+        return OptimizeResultOutput(failure(exc))
+
+    outcome = job.outcome
+    best_ev = outcome.best_state.evaluated
+    snapshot_meta = getattr(job, "_snapshot_meta", None)
+    assert snapshot_meta is not None
+    best_points = _point_budgets_from_calc(snapshot_meta, best_ev.calc, idx)
+    best_tree = OptimizedTree(
+        nodes=sorted(best_ev.normal_nodes),
+        node_overrides=_format_overrides_out(best_ev.overrides),
+        points=best_points,
+    )
+    all_warnings = list(dict.fromkeys(list(job.warnings) + list(best_ev.warnings)))
+    terminal_state: Literal["done", "cancelled"] = "cancelled" if outcome.cancelled else "done"
+
+    if not outcome.hard_satisfied:
+        return OptimizeResultOutput(
+            OptimizeUnsatisfiable(
+                **metadata("pob_recalculated"),
+                error="constraints_unsatisfiable",
+                error_detail=(
+                    f"No evaluated tree satisfied all hard constraints "
+                    f"(closest violations: {', '.join(outcome.best_state.assessment.violations)})."
+                ),
+                hint="Inspect deficit_breakdown and closest_tree, or relax constraints / upgrade gear template.",
+                context=job.job_id,
+                slot=job.slot,
+                job_id=job.job_id,
+                state=terminal_state,
+                evaluated_count=outcome.evaluated_count,
+                cache_hits=outcome.cache_hits,
+                method=job.method,
+                objective=job.objective,
+                ranking_mode=outcome.ranking_mode,
+                evaluation_mode=job.evaluation_mode,
+                constraints_applied=outcome.constraints_applied,
+                gear_template=job.gear_template,
+                config_summary=best_ev.stats.config_summary,
+                optimality="best_of_evaluated",
+                closest_tree=best_tree,
+                closest_stats=best_ev.stats,
+                deficit_breakdown=dict(outcome.best_state.assessment.deficits),
+                constraint_violations=list(outcome.best_state.assessment.violations),
+                truncated=outcome.truncated,
+                truncation_reason=outcome.truncation_reason,
+                elapsed_seconds=round(outcome.elapsed_seconds, 4),
+                warnings=all_warnings,
+            )
+        )
+
+    pareto_entries = [
+        ParetoEntry(
+            nodes=sorted(st.evaluated.normal_nodes),
+            node_overrides=_format_overrides_out(st.evaluated.overrides),
+            points_used=len(st.evaluated.normal_nodes),
+            full_dps=st.evaluated.stats.full_dps,
+            total_ehp=st.evaluated.stats.total_ehp,
+            movement_speed=st.evaluated.stats.movement_speed,
+            life=st.evaluated.stats.life,
+            energy_shield=st.evaluated.stats.energy_shield,
+            path_summary=_path_summary_entries(st.acquired_major, idx),
+        )
+        for st in outcome.pareto
+    ]
+
+    return OptimizeResultOutput(
+        OptimizeResult(
+            **metadata("pob_recalculated"),
+            slot=job.slot,
+            job_id=job.job_id,
+            state=terminal_state,
+            best_tree=best_tree,
+            stats=best_ev.stats,
+            evaluated_count=outcome.evaluated_count,
+            cache_hits=outcome.cache_hits,
+            method=job.method,
+            objective=job.objective,
+            ranking_mode=outcome.ranking_mode,
+            evaluation_mode=job.evaluation_mode,
+            constraints_applied=outcome.constraints_applied,
+            gear_template=job.gear_template,
+            config_summary=best_ev.stats.config_summary,
+            path_summary=_path_summary_entries(outcome.best_state.acquired_major, idx),
+            optimality="best_of_evaluated",
+            pareto=pareto_entries,
+            pareto_note="byproduct_of_search",
+            truncated=outcome.truncated,
+            truncation_reason=outcome.truncation_reason,
+            elapsed_seconds=round(outcome.elapsed_seconds, 4),
+            warnings=all_warnings,
+        )
+    )
+
+
+@mcp.tool()
+async def poe2_pob_optimize_cancel(job_id: str) -> ToolResult[OptimizeCancelled]:
+    """Cancel a running optimization job at the next evaluation boundary while keeping the best candidate so far."""
+    try:
+        job = await jobs.cancel(job_id, wait_timeout=min(settings.calc_timeout, 5.0))
+    except InputError as exc:
+        return ToolResult[OptimizeCancelled](failure(exc))
+
+    warnings = list(job.warnings)
+    if job.state == "done":
+        warnings.append("Job had already finished before cancellation.")
+    return ToolResult[OptimizeCancelled](
+        OptimizeCancelled(
+            **metadata("pob_recalculated"),
+            slot=job.slot,
+            job_id=job.job_id,
+            state=job.state,
+            evaluated_count=job.evaluated_count,
+            best_available=job.outcome is not None or job.best_stats is not None,
+            warnings=warnings,
+        )
+    )
 
 
 def main() -> None:
