@@ -96,6 +96,194 @@ local function change(req)
     return {before=before, after=after, warnings=warnings}
 end
 
+local function exportIndex()
+    local tree = (main and main.tree and main.tree[latestTreeVersion]) or build.latestTree or build.spec.tree
+    local classes = {}
+    for id, cls in pairs(tree.classes) do
+        local ascs = {}
+        for aid, a in pairs(cls.classes or {}) do
+            if aid ~= 0 then
+                table.insert(ascs, {
+                    id = aid,
+                    name = a.name,
+                    internal_id = a.internalId or "",
+                    start_node_id = a.startNodeId,
+                })
+            end
+        end
+        table.insert(classes, {
+            id = id,
+            integer_id = cls.integerId or id,
+            name = cls.name,
+            start_node_id = cls.startNodeId,
+            base_str = cls.base_str or 0,
+            base_dex = cls.base_dex or 0,
+            base_int = cls.base_int or 0,
+            ascendancies = ascs,
+        })
+    end
+
+    local nodes = {}
+    for id, n in pairs(tree.nodes) do
+        if type(id) == "number" and n.type ~= "OnlyImage" then
+            local seen, conns = {}, {}
+            for _, cid in ipairs(n.linkedId or {}) do
+                if type(cid) == "number" and not seen[cid] then
+                    seen[cid] = true
+                    table.insert(conns, cid)
+                end
+            end
+            table.sort(conns)
+            local entry = {
+                id = id,
+                n = n.dn or n.name or "",
+                t = n.type or "Normal",
+                s = n.sd or n.stats or {},
+                c = conns,
+                a = n.isAttribute == true,
+                asc = n.ascendancyName,
+                mco = n.isMultipleChoiceOption == true,
+            }
+            if n.isAttribute and n.options then
+                local opts = {}
+                for k, v in pairs(n.options) do
+                    opts[tostring(k)] = {
+                        name = v.dn or v.name or "",
+                        stats = v.sd or v.stats or {},
+                    }
+                end
+                entry.o = opts
+            end
+            table.insert(nodes, entry)
+        end
+    end
+
+    local gems = {}
+    for gid, g in pairs(data.gems) do
+        local sk = g.grantedEffectId and data.skills[g.grantedEffectId] or nil
+        local lvls = {}
+        local isRes = false
+        if sk and sk.levels then
+            for lvl, ldata in pairs(sk.levels) do
+                if type(lvl) == "number" and type(ldata) == "table" then
+                    local sf = ldata.spiritReservationFlat
+                    local sp = ldata.spiritReservationPercent
+                    if (sf and sf > 0) or (sp and sp > 0) then
+                        isRes = true
+                    end
+                    lvls[tostring(lvl)] = {
+                        r = ldata.levelRequirement or 0,
+                        sf = sf,
+                        sp = sp,
+                    }
+                end
+            end
+        end
+        table.insert(gems, {
+            id = gid,
+            name = g.name or "",
+            base_type_name = g.baseTypeName or g.name or "",
+            game_id = g.gameId or gid,
+            variant_id = g.variantId or "",
+            granted_effect_id = g.grantedEffectId or "",
+            gem_type = g.gemType or "",
+            support = sk and sk.support == true or false,
+            req_str = g.reqStr or 0,
+            req_dex = g.reqDex or 0,
+            req_int = g.reqInt or 0,
+            natural_max_level = g.naturalMaxLevel or 20,
+            is_reservation = isRes,
+            levels = lvls,
+        })
+    end
+
+    local quests = {}
+    for _, q in ipairs(data.questRewards or {}) do
+        local key = nil
+        if q.useConfig ~= false then
+            key = "quest" .. (q.Description or "") .. (q.Area or "") .. (q.Info or "")
+        end
+        table.insert(quests, {
+            act = q.Act or 0,
+            description = q.Description or "",
+            area = q.Area or "",
+            info = q.Info or "",
+            stat = q.Stat,
+            quest_points = q.questPoints or 0,
+            area_level = q.AreaLevel or 0,
+            use_config = q.useConfig ~= false,
+            config_key = key,
+        })
+    end
+
+    local configVars = {}
+    if build.configTab and build.configTab.varControls then
+        for k, _ in pairs(build.configTab.varControls) do
+            table.insert(configVars, k)
+        end
+    end
+
+    return {
+        ok = true,
+        target_version = build.targetVersion or liveTargetVersion,
+        tree_version = (tree and tree.treeVersion) or latestTreeVersion,
+        max_enemy_level = data.misc.MaxEnemyLevel or 85,
+        classes = classes,
+        nodes = nodes,
+        gems = gems,
+        quest_rewards = quests,
+        config_vars = configVars,
+    }
+end
+
+local function recalc(req)
+    loadXml(req.xml)
+    build.buildFlag = true
+    runCallback("OnFrame")
+    assert(not launch.promptMsg and build.calcsTab.mainOutput.Life, "PoB2 build recalculation failed")
+    local saved = assert(build:SaveDB("code"))
+    original = saved
+    local out = build.calcsTab.mainOutput
+    local used, ascUsed, secAscUsed, socketsUsed, ws1Used, ws2Used = build.spec:CountAllocNodes()
+    local spirit = out.Spirit or 0
+    local spiritUnreserved = out.SpiritUnreserved
+    local spiritReserved = nil
+    if spiritUnreserved ~= nil then
+        spiritReserved = spirit - spiritUnreserved
+    elseif out.SpiritReserved ~= nil then
+        spiritReserved = out.SpiritReserved
+    end
+    return {
+        ok = true,
+        xml = saved,
+        calc = {
+            spirit = spirit,
+            spirit_unreserved = spiritUnreserved,
+            spirit_reserved = spiritReserved,
+            spirit_reserved_output = out.SpiritReserved,
+            str = out.Str or 0,
+            dex = out.Dex or 0,
+            int = out.Int or 0,
+            req_str = out.ReqStr or 0,
+            req_dex = out.ReqDex or 0,
+            req_int = out.ReqInt or 0,
+            extra_points = out.ExtraPoints or 0,
+            extra_weapon_set_points = out.PassivePointsToWeaponSetPoints or 0,
+            effective_enemy_level = build.configTab and build.configTab.enemyLevel or nil,
+            max_enemy_level = data.misc.MaxEnemyLevel or 85,
+            tree_version = build.spec and build.spec.treeVersion or nil,
+            counts = {
+                passive_used = used,
+                ascendancy_used = ascUsed,
+                secondary_ascendancy_used = secAscUsed,
+                sockets_used = socketsUsed,
+                weapon_set_1_used = ws1Used,
+                weapon_set_2_used = ws2Used,
+            },
+        },
+    }
+end
+
 reply({ready=true})
 for line in io.lines() do
     local ok, result = pcall(function()
@@ -104,6 +292,12 @@ for line in io.lines() do
             loadXml(req.xml)
             original = req.xml
             return {ok=true}
+        end
+        if req.op == "index" then
+            return exportIndex()
+        end
+        if req.op == "recalc" then
+            return recalc(req)
         end
         assert(original and (req.op == "eval" or req.op == "apply"))
         return change(req)

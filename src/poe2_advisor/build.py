@@ -1,9 +1,9 @@
 import math
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from xml.etree.ElementTree import Element
 
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 ELEMENTS = ("fire", "cold", "lightning")
 KEYSTONES = {"56349": "Chaos Inoculation", "57513": "Eldritch Battery", "45918": "Mind Over Matter"}
@@ -31,6 +31,11 @@ class ConfigSummary(BaseModel):
     charges: dict[str, float | None]
     buffs: dict[str, str]
     inputs: dict[str, bool | float | str]
+    enemy_level: int | None = None
+    enemy_level_effective: int | None = None
+    enemy_level_pinned: bool = False
+    enemy_level_capped: bool = False
+    defaults_used: list[str] = Field(default_factory=list)
 
 
 class Stats(BaseModel):
@@ -112,6 +117,19 @@ class Build:
     warnings: list[str]
     equipped_text: dict[str, str]
     source: str = "pob_saved_stats"
+    tree_version: str | None = None
+    act: int | None = None
+    bonus_points: int | None = None
+    bonus_spirit: int | None = None
+    gear_template: str | None = None
+    weapon_type: str | None = None
+    level_band: int | None = None
+    gear_customized: bool = False
+    enemy_level_pinned: bool = False
+    requested_enemy_level: int | None = None
+    manual_overrides: dict[int, str] = field(default_factory=dict)
+    resolved_overrides: dict[int, tuple[str, bool]] = field(default_factory=dict)
+    calc_meta: dict = field(default_factory=dict)
 
 
 def parse_build(xml: str, root: Element, warnings: list[str]) -> Build:
@@ -161,6 +179,8 @@ def parse_build(xml: str, root: Element, warnings: list[str]) -> Build:
         # XML omits unchanged inputs. Use the verified 0_5 default only.
         boss = "Pinnacle" if version == "0_5" and config is not None else None
         boss_source = "pob_config_default" if boss else "unavailable"
+    raw_enemy_level = inputs.get("enemyLevel")
+    enemy_level_val = int(raw_enemy_level) if isinstance(raw_enemy_level, (int, float)) else None
     summary = ConfigSummary(
         main_skill=main_skill,
         boss=str(boss) if boss is not None else None,
@@ -168,6 +188,8 @@ def parse_build(xml: str, root: Element, warnings: list[str]) -> Build:
         inputs=inputs,
         charges={k: saved.get(k) for k in ("PowerCharges", "FrenzyCharges", "EnduranceCharges")},
         buffs=dict(buffs.attrib) if buffs is not None else {},
+        enemy_level=enemy_level_val,
+        enemy_level_pinned=enemy_level_val is not None,
     )
     items = active(root, "Items", "ItemSet", "activeItemSet", warnings)
     weapon_set = (
@@ -239,4 +261,7 @@ def parse_build(xml: str, root: Element, warnings: list[str]) -> Build:
         ),
         warnings,
         {slot: items_by_id[item_id] for slot, item_id in equipped_slots.items() if item_id in items_by_id},
+        tree_version=version,
+        enemy_level_pinned=enemy_level_val is not None,
+        requested_enemy_level=enemy_level_val,
     )

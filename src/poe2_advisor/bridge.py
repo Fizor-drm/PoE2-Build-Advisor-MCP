@@ -78,6 +78,59 @@ class Bridge:
             )
         return result
 
+    async def index(self, timeout: float) -> dict:
+        """Fetch live canonical tree/class/gem/quest data from the resident PoB2 worker."""
+        for attempt in range(2):
+            try:
+                async with asyncio.timeout(timeout):
+                    if self.process is None:
+                        await self._start()
+                    return await self._send(op="index")
+            except InputError as exc:
+                if exc.code == "pob_calc_failed":
+                    await self.close()
+                raise
+            except asyncio.CancelledError:
+                await self.close()
+                raise
+            except (TimeoutError, OSError, ValueError) as exc:
+                await self.close()
+                if attempt:
+                    code = "pob_calc_timeout" if isinstance(exc, TimeoutError) else "pob_calc_failed"
+                    raise InputError(
+                        code, "PoB2 failed to export game index after a restart.", "Check the runtime."
+                    ) from exc
+        raise AssertionError("unreachable")
+
+    async def recalc(self, xml: str, timeout: float) -> dict:
+        """Load candidate XML, recalculate and return saved XML + live calc output.
+
+        Caller holds bridge.lock through Python slot commit and sets bridge.loaded only after commit.
+        """
+        for attempt in range(2):
+            try:
+                async with asyncio.timeout(timeout):
+                    if self.process is None:
+                        await self._start()
+                    self.loaded = None
+                    return await self._send(op="recalc", xml=xml)
+            except InputError as exc:
+                self.loaded = None
+                if exc.code == "pob_calc_failed":
+                    await self.close()
+                raise
+            except asyncio.CancelledError:
+                await self.close()
+                raise
+            except (TimeoutError, OSError, ValueError) as exc:
+                await self.close()
+                if attempt:
+                    code = "pob_calc_timeout" if isinstance(exc, TimeoutError) else "pob_calc_failed"
+                    raise InputError(
+                        code, "PoB2 failed after a restart.", "Check the runtime and build."
+                    ) from exc
+        raise AssertionError("unreachable")
+
     async def change(self, build: Build, timeout: float, **request) -> dict:
         """Caller holds lock through Python slot commit. Retry from that committed XML only."""
         for attempt in range(2):

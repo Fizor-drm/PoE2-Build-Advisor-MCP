@@ -17,6 +17,7 @@ class Failure(Metadata):
     error: str
     error_detail: str
     hint: str
+    context: str | None = None
 
 
 class Success(Metadata):
@@ -64,6 +65,129 @@ class Evaluated(Success):
 
 
 class Applied(Evaluated):
+    stats: Stats
+
+
+class PointBudget(BaseModel):
+    used: int
+    available: int
+
+
+class PointBudgets(BaseModel):
+    passive: PointBudget
+    ascendancy: PointBudget
+    weapon_set: PointBudget
+
+
+class BudgetOverrides(BaseModel):
+    act: int | None = None
+    bonus_points: int | None = None
+    bonus_spirit: int | None = None
+
+
+class NodeOverrideEntry(BaseModel):
+    attr: Literal["str", "dex", "int"]
+    auto: bool
+
+
+class TreeNodeSummary(BaseModel):
+    id: int
+    name: str
+    type: str
+    stats: list[str]
+    connections: list[int]
+    attribute_choice: bool
+    ascendancy: str | None = None
+    options: dict[str, list[str]] | None = None
+
+
+class TreeLookupResult(Metadata):
+    ok: Literal[True] = True
+    pob_commit: str
+    tree_version: str
+    query: str
+    total_matches: int
+    nodes: list[TreeNodeSummary]
+    warnings: list[str]
+
+
+class Created(Success):
+    character_class: str = Field(alias="class")
+    ascendancy: str | None
+    level: int
+    name: str | None = None
+    points: PointBudgets
+    budget_overrides: BudgetOverrides
+    spirit_cap: float | None
+    gear_template: str
+    weapon_type: str | None
+    level_band: int | None
+    config_summary: ConfigSummary
+    stats: Stats
+
+
+class LevelUpdated(Success):
+    level: int
+    points: PointBudgets
+    budget_overrides: BudgetOverrides
+    spirit_cap: float | None
+    config_summary: ConfigSummary
+    stats: Stats
+
+
+class GearTemplateApplied(Success):
+    gear_template: str
+    weapon_type: str | None
+    level_band: int | None
+    equipped_slots: list[str]
+    stats: Stats
+
+
+class ConfigUpdated(Success):
+    config_summary: ConfigSummary
+    stats: Stats
+
+
+class GemInput(BaseModel):
+    name: str
+    level: int = 1
+    quality: int = 0
+    enabled: bool = True
+
+
+class SkillGroupInput(BaseModel):
+    label: str = ""
+    gems: list[GemInput]
+    enabled: bool = True
+    weapon_set: Literal[1, 2] | None = None
+
+
+class MainSkillInfo(BaseModel):
+    group_label: str
+    group_index: int
+    skill_name: str | None
+    selection_method: Literal["explicit", "inferred"]
+
+
+class SpiritSummary(BaseModel):
+    reserved: float | None
+    cap: float | None
+    unreserved: float | None
+    over_cap: bool
+
+
+class SkillsUpdated(Success):
+    main_skill: MainSkillInfo
+    spirit: SpiritSummary
+    stats: Stats
+
+
+class TreeUpdated(Success):
+    points: PointBudgets
+    allocated_count: int
+    node_overrides: dict[str, NodeOverrideEntry]
+    path_nodes_added: list[int]
+    nodes_cascade_removed: list[int]
     stats: Stats
 
 

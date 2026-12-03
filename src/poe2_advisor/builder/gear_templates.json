@@ -1,0 +1,284 @@
+{
+  "_comment": "Editable PoE2 leveling gear templates (weapon_type x level_band). All base names match PoB2 v0.23.1 Data/Bases.",
+  "level_bands": [10, 25, 45, 65],
+  "class_default_weapon": {
+    "Witch": "wand",
+    "Sorceress": "wand",
+    "Ranger": "bow",
+    "Huntress": "spear",
+    "Warrior": "two_hand_mace",
+    "Mercenary": "crossbow",
+    "Monk": "quarterstaff",
+    "Druid": "staff"
+  },
+  "weapons": {
+    "wand": {
+      "style": "spell",
+      "10": { "main_hand": "Attuned Wand", "off_hand": "Antler Focus" },
+      "25": { "main_hand": "Galvanic Wand", "off_hand": "Antler Focus" },
+      "45": { "main_hand": "Frigid Wand", "off_hand": "Wreath Focus" },
+      "65": { "main_hand": "Dueling Wand", "off_hand": "Wreath Focus" }
+    },
+    "staff": {
+      "style": "spell",
+      "10": { "main_hand": "Chiming Staff" },
+      "25": { "main_hand": "Chiming Staff" },
+      "45": { "main_hand": "Chiming Staff" },
+      "65": { "main_hand": "Chiming Staff" }
+    },
+    "quarterstaff": {
+      "style": "attack",
+      "10": { "main_hand": "Long Quarterstaff" },
+      "25": { "main_hand": "Long Quarterstaff" },
+      "45": { "main_hand": "Reaching Quarterstaff" },
+      "65": { "main_hand": "Warding Quarterstaff" }
+    },
+    "bow": {
+      "style": "attack",
+      "10": { "main_hand": "Shortbow", "off_hand": "Fire Quiver" },
+      "25": { "main_hand": "Composite Bow", "off_hand": "Two-Point Quiver" },
+      "45": { "main_hand": "Artillery Bow", "off_hand": "Serrated Quiver" },
+      "65": { "main_hand": "Heavy Bow", "off_hand": "Visceral Quiver" }
+    },
+    "crossbow": {
+      "style": "attack",
+      "10": { "main_hand": "Sturdy Crossbow" },
+      "25": { "main_hand": "Dyad Crossbow" },
+      "45": { "main_hand": "Taut Crossbow" },
+      "65": { "main_hand": "Esoteric Crossbow" }
+    },
+    "spear": {
+      "style": "attack",
+      "10": { "main_hand": "Hunting Spear", "off_hand": "Pelage Targe" },
+      "25": { "main_hand": "War Spear", "off_hand": "Ridged Buckler" },
+      "45": { "main_hand": "Crossblade Spear", "off_hand": "Painted Crest Shield" },
+      "65": { "main_hand": "Helix Spear", "off_hand": "Painted Crest Shield" }
+    },
+    "one_hand_sword": {
+      "style": "attack",
+      "10": { "main_hand": "Broadsword" },
+      "25": { "main_hand": "Charred Shortsword" },
+      "45": { "main_hand": "Cutlass" },
+      "65": { "main_hand": "Dark Blade" }
+    },
+    "one_hand_sword_shield": {
+      "style": "attack",
+      "10": { "main_hand": "Broadsword", "off_hand": "Pelage Targe" },
+      "25": { "main_hand": "Charred Shortsword", "off_hand": "Ridged Buckler" },
+      "45": { "main_hand": "Cutlass", "off_hand": "Painted Crest Shield" },
+      "65": { "main_hand": "Dark Blade", "off_hand": "Painted Crest Shield" }
+    },
+    "dual_wield_sword": {
+      "style": "attack",
+      "10": { "main_hand": "Broadsword", "off_hand": "Broadsword" },
+      "25": { "main_hand": "Charred Shortsword", "off_hand": "Charred Shortsword" },
+      "45": { "main_hand": "Cutlass", "off_hand": "Cutlass" },
+      "65": { "main_hand": "Dark Blade", "off_hand": "Dark Blade" }
+    },
+    "two_hand_sword": {
+      "style": "attack",
+      "10": { "main_hand": "Iron Greatsword" },
+      "25": { "main_hand": "Rippled Greatsword" },
+      "45": { "main_hand": "Keen Greatsword" },
+      "65": { "main_hand": "Ultra Greatsword" }
+    },
+    "one_hand_mace": {
+      "style": "attack",
+      "10": { "main_hand": "Slim Mace" },
+      "25": { "main_hand": "Warpick" },
+      "45": { "main_hand": "Calescent Hammer" },
+      "65": { "main_hand": "Calescent Hammer" }
+    },
+    "one_hand_mace_shield": {
+      "style": "attack",
+      "10": { "main_hand": "Slim Mace", "off_hand": "Pelage Targe" },
+      "25": { "main_hand": "Warpick", "off_hand": "Ridged Buckler" },
+      "45": { "main_hand": "Calescent Hammer", "off_hand": "Painted Crest Shield" },
+      "65": { "main_hand": "Calescent Hammer", "off_hand": "Painted Crest Shield" }
+    },
+    "two_hand_mace": {
+      "style": "attack",
+      "10": { "main_hand": "Oak Greathammer" },
+      "25": { "main_hand": "Cultist Greathammer" },
+      "45": { "main_hand": "Snakewood Greathammer" },
+      "65": { "main_hand": "Giant Maul" }
+    },
+    "sceptre": {
+      "style": "spell",
+      "10": { "main_hand": "Stoic Sceptre" },
+      "25": { "main_hand": "Ochre Sceptre" },
+      "45": { "main_hand": "Devotional Sceptre" },
+      "65": { "main_hand": "Hallowed Sceptre" }
+    },
+    "one_hand_axe": {
+      "style": "attack",
+      "10": { "main_hand": "Bearded Axe" },
+      "25": { "main_hand": "Bandit Hatchet" },
+      "45": { "main_hand": "Boarding Hatchet" },
+      "65": { "main_hand": "Dread Hatchet" }
+    },
+    "two_hand_axe": {
+      "style": "attack",
+      "10": { "main_hand": "Executioner Greataxe" },
+      "25": { "main_hand": "Elegant Glaive" },
+      "45": { "main_hand": "Reaver Glaive" },
+      "65": { "main_hand": "Vile Greataxe" }
+    },
+    "dagger": {
+      "style": "attack",
+      "10": { "main_hand": "Crone Knife" },
+      "25": { "main_hand": "Moon Dagger" },
+      "45": { "main_hand": "Mail Breaker" },
+      "65": { "main_hand": "Cinquedea" }
+    },
+    "claw": {
+      "style": "attack",
+      "10": { "main_hand": "Pict Claw" },
+      "25": { "main_hand": "Plated Claw" },
+      "45": { "main_hand": "Razorglass Claw" },
+      "65": { "main_hand": "Talon Claw" }
+    },
+    "flail": {
+      "style": "attack",
+      "10": { "main_hand": "Chain Flail" },
+      "25": { "main_hand": "Twin Flail" },
+      "45": { "main_hand": "Guarded Flail" },
+      "65": { "main_hand": "Abyssal Flail" }
+    }
+  },
+  "armour_bases": {
+    "10": {
+      "Body Armour": "Pelt Mantle",
+      "Helmet": "Wrapped Greathelm",
+      "Gloves": "Tempered Mitts",
+      "Boots": "Mail Sabatons",
+      "Amulet": "Amber Amulet",
+      "Ring 1": "Ruby Ring",
+      "Ring 2": "Ruby Ring",
+      "Belt": "Linen Belt"
+    },
+    "25": {
+      "Body Armour": "Pelt Mantle",
+      "Helmet": "Wrapped Greathelm",
+      "Gloves": "Tempered Mitts",
+      "Boots": "Lattice Sandals",
+      "Amulet": "Stellar Amulet",
+      "Ring 1": "Amethyst Ring",
+      "Ring 2": "Ruby Ring",
+      "Belt": "Plate Belt"
+    },
+    "45": {
+      "Body Armour": "Pelt Mantle",
+      "Helmet": "Solid Mask",
+      "Gloves": "Plated Mitts",
+      "Boots": "Steelpoint Shoes",
+      "Amulet": "Lament Amulet",
+      "Ring 1": "Amethyst Ring",
+      "Ring 2": "Ruby Ring",
+      "Belt": "Double Belt"
+    },
+    "65": {
+      "Body Armour": "Vile Robe",
+      "Helmet": "Magus Tiara",
+      "Gloves": "Grim Gloves",
+      "Boots": "Pious Leggings",
+      "Amulet": "Lament Amulet",
+      "Ring 1": "Amethyst Ring",
+      "Ring 2": "Ruby Ring",
+      "Belt": "Fine Belt"
+    }
+  },
+  "mods": {
+    "act_white": {
+      "weapon_rarity": "Normal",
+      "armour_rarity": "Magic",
+      "10": {
+        "Body Armour": ["+20 to maximum Life", "+10% to Fire Resistance"],
+        "Boots": ["10% increased Movement Speed", "+10% to Cold Resistance"],
+        "Ring 1": ["+10% to Lightning Resistance"]
+      },
+      "25": {
+        "Body Armour": ["+35 to maximum Life", "+15% to Fire Resistance"],
+        "Helmet": ["+25 to maximum Life", "+15% to Cold Resistance"],
+        "Boots": ["15% increased Movement Speed", "+15% to Lightning Resistance"],
+        "Ring 1": ["+15% to Fire Resistance"]
+      },
+      "45": {
+        "Body Armour": ["+55 to maximum Life", "+20% to Fire Resistance"],
+        "Helmet": ["+40 to maximum Life", "+20% to Cold Resistance"],
+        "Gloves": ["+35 to maximum Life", "+20% to Lightning Resistance"],
+        "Boots": ["20% increased Movement Speed", "+20% to Fire Resistance"],
+        "Belt": ["+45 to maximum Life", "+20% to Cold Resistance"]
+      },
+      "65": {
+        "Body Armour": ["+75 to maximum Life", "+25% to Fire Resistance"],
+        "Helmet": ["+55 to maximum Life", "+25% to Cold Resistance"],
+        "Gloves": ["+45 to maximum Life", "+25% to Lightning Resistance"],
+        "Boots": ["25% increased Movement Speed", "+25% to Fire Resistance"],
+        "Belt": ["+60 to maximum Life", "+25% to Cold Resistance"]
+      }
+    },
+    "act_rare": {
+      "weapon_rarity": "Rare",
+      "armour_rarity": "Rare",
+      "attack_weapon": {
+        "10": ["35% increased Physical Damage", "Adds 3 to 6 Physical Damage"],
+        "25": ["55% increased Physical Damage", "Adds 7 to 14 Physical Damage", "10% increased Attack Speed"],
+        "45": ["75% increased Physical Damage", "Adds 14 to 26 Physical Damage", "14% increased Attack Speed"],
+        "65": ["95% increased Physical Damage", "Adds 22 to 42 Physical Damage", "16% increased Attack Speed"]
+      },
+      "spell_weapon": {
+        "10": ["25% increased Spell Damage", "8% increased Cast Speed"],
+        "25": ["45% increased Spell Damage", "12% increased Cast Speed"],
+        "45": ["65% increased Spell Damage", "16% increased Cast Speed"],
+        "65": ["85% increased Spell Damage", "20% increased Cast Speed"]
+      },
+      "off_hand": {
+        "10": ["+20 to maximum Life", "+10% to Fire Resistance"],
+        "25": ["+35 to maximum Life", "+18% to Cold Resistance"],
+        "45": ["+50 to maximum Life", "+24% to Lightning Resistance"],
+        "65": ["+65 to maximum Life", "+30% to Fire Resistance"]
+      },
+      "10": {
+        "Body Armour": ["+30 to maximum Life", "+15% to Fire Resistance", "+15% to Cold Resistance"],
+        "Helmet": ["+25 to maximum Life", "+15% to Lightning Resistance"],
+        "Gloves": ["+20 to maximum Life", "+12% to Fire Resistance"],
+        "Boots": ["10% increased Movement Speed", "+20 to maximum Life", "+12% to Cold Resistance"],
+        "Amulet": ["+20 to maximum Life", "+10% to all Elemental Resistances"],
+        "Ring 1": ["+20 to maximum Life", "+15% to Fire Resistance"],
+        "Ring 2": ["+20 to maximum Life", "+15% to Lightning Resistance"],
+        "Belt": ["+25 to maximum Life", "+15% to Cold Resistance"]
+      },
+      "25": {
+        "Body Armour": ["+50 to maximum Life", "+22% to Fire Resistance", "+22% to Cold Resistance"],
+        "Helmet": ["+40 to maximum Life", "+22% to Lightning Resistance"],
+        "Gloves": ["+35 to maximum Life", "+18% to Fire Resistance"],
+        "Boots": ["15% increased Movement Speed", "+35 to maximum Life", "+18% to Cold Resistance"],
+        "Amulet": ["+35 to maximum Life", "+12% to all Elemental Resistances"],
+        "Ring 1": ["+30 to maximum Life", "+22% to Fire Resistance", "+15% to Cold Resistance"],
+        "Ring 2": ["+30 to maximum Life", "+22% to Lightning Resistance", "+15% to Fire Resistance"],
+        "Belt": ["+45 to maximum Life", "+22% to Cold Resistance"]
+      },
+      "45": {
+        "Body Armour": ["+75 to maximum Life", "+30% to Fire Resistance", "+30% to Cold Resistance"],
+        "Helmet": ["+60 to maximum Life", "+30% to Lightning Resistance", "+20% to Fire Resistance"],
+        "Gloves": ["+50 to maximum Life", "+25% to Cold Resistance", "+25% to Lightning Resistance"],
+        "Boots": ["20% increased Movement Speed", "+50 to maximum Life", "+25% to Fire Resistance"],
+        "Amulet": ["+50 to maximum Life", "+15% to all Elemental Resistances"],
+        "Ring 1": ["+45 to maximum Life", "+28% to Fire Resistance", "+20% to Lightning Resistance"],
+        "Ring 2": ["+45 to maximum Life", "+28% to Cold Resistance", "+20% to Fire Resistance"],
+        "Belt": ["+65 to maximum Life", "+28% to Lightning Resistance", "+20% to Cold Resistance"]
+      },
+      "65": {
+        "Body Armour": ["+95 to maximum Life", "+35% to Fire Resistance", "+35% to Cold Resistance"],
+        "Helmet": ["+75 to maximum Life", "+35% to Lightning Resistance", "+25% to Fire Resistance"],
+        "Gloves": ["+65 to maximum Life", "+30% to Cold Resistance", "+30% to Lightning Resistance"],
+        "Boots": ["25% increased Movement Speed", "+65 to maximum Life", "+30% to Fire Resistance"],
+        "Amulet": ["+65 to maximum Life", "+16% to all Elemental Resistances"],
+        "Ring 1": ["+60 to maximum Life", "+32% to Fire Resistance", "+25% to Lightning Resistance"],
+        "Ring 2": ["+60 to maximum Life", "+32% to Cold Resistance", "+25% to Fire Resistance"],
+        "Belt": ["+80 to maximum Life", "+32% to Lightning Resistance", "+25% to Cold Resistance"]
+      }
+    }
+  }
+}

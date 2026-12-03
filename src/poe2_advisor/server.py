@@ -1,11 +1,14 @@
 import asyncio
 import base64
+import inspect
 import re
 import sys
 import zlib
 from collections import Counter
 from contextlib import asynccontextmanager
-from typing import Annotated, Literal
+from pathlib import Path
+from typing import Annotated, Any, Literal
+from xml.etree import ElementTree as ET
 
 from mcp.server.fastmcp import FastMCP
 from pydantic import Field, FiniteFloat
@@ -21,22 +24,58 @@ from .advisor import (
 )
 from .audit import audit
 from .bridge import Bridge
-from .build import Build, parse_build
-from .codec import MAX_CODE, InputError, decode, too_large
+from .build import Build, active, parse_build
+from .builder import (
+    AttrName,
+    ClassInfo,
+    GameIndex,
+    GearTemplateName,
+    apply_config_xml,
+    apply_gear_xml,
+    apply_quest_and_spirit_config,
+    apply_skills_xml,
+    apply_tree_op,
+    apply_tree_xml,
+    build_empty_xml,
+    ensure_pinned_enemy_level_xml,
+    extract_spec_state,
+    render_template_items,
+    resolve_auto_overrides,
+    select_level_band,
+    serialize_xml,
+    validate_node_overrides,
+    verify_gear_template_applied,
+)
+from .codec import MAX_CODE, InputError, decode, parse_xml, too_large
 from .fetcher import fetch
 from .items import differences, normalize
 from .market import Filter, Objective, base_name, price_guard, search, weapon_category
 from .results import (
     Applied,
     Audited,
+    BudgetOverrides,
+    ConfigUpdated,
+    Created,
     Evaluated,
     Exported,
     Failure,
+    GearTemplateApplied,
+    LevelUpdated,
     Loaded,
+    MainSkillInfo,
     Measured,
+    NodeOverrideEntry,
+    PointBudget,
+    PointBudgets,
+    SkillGroupInput,
+    SkillsUpdated,
+    SpiritSummary,
     ToolResult,
+    TreeLookupResult,
+    TreeNodeSummary,
+    TreeUpdated,
 )
-from .runtime import setup_cli
+from .runtime import COMMIT, runtime_dir, setup_cli
 from .settings import read_settings
 
 bridge = Bridge()
@@ -53,6 +92,7 @@ async def lifespan(_server):
 mcp = FastMCP("poe2-advisor", lifespan=lifespan)
 settings = read_settings()
 slots: dict[str, Build] = {}
+_index_cache: tuple[Path, GameIndex] | None = None
 
 
 def metadata(source: str) -> dict[str, str]:
@@ -60,7 +100,201 @@ def metadata(source: str) -> dict[str, str]:
 
 
 def failure(exc: InputError) -> Failure:
-    return Failure(**metadata("poe2_advisor"), error=exc.code, error_detail=str(exc), hint=exc.hint)
+    return Failure(
+        **metadata("poe2_advisor"),
+        error=exc.code,
+        error_detail=str(exc),
+        hint=exc.hint,
+        context=exc.context,
+    )
+
+
+PINNED_PATCH = "0.5.5"
+PINNED_TREE_VERSION = "0_5"
+
+
+def _detect_runtime_commit(rt: Path) -> str:
+    marker = rt / "advisor-runtime.txt"
+    if marker.is_file():
+        value = marker.read_text(encoding="ascii", errors="ignore").strip()
+        if value:
+            return value
+    # Check git checkout metadata (either runtime dir or its parent checkout root).
+    for base in (rt, rt.parent):
+        head = base / ".git" / "HEAD"
+        if head.is_file():
+            content = head.read_text(encoding="ascii", errors="ignore").strip()
+            if content.startswith("ref:"):
+                ref_path = base / ".git" / content.removeprefix("ref:").strip()
+                if ref_path.is_file():
+                    sha = ref_path.read_text(encoding="ascii", errors="ignore").strip()
+                    if sha:
+                        return sha
+            elif content:
+                return content
+    return "unverified"
+
+
+def _validate_runtime_and_patch(rt: Path, tree_version: str | None = None) -> str:
+    if settings.patch != PINNED_PATCH:
+        raise InputError(
+            "tree_data_version_mismatch",
+            f"Configured patch {settings.patch!r} does not match pinned PoB2 data patch {PINNED_PATCH!r}.",
+            f"Use patch {PINNED_PATCH} or update PoB2 data bindings for this patch.",
+        )
+    if not rt.is_dir() or not (rt / "HeadlessWrapper.lua").is_file():
+        raise InputError(
+            "pob_runtime_missing", "PoB2 runtime is not installed.", "Run: poe2-advisor setup pob2"
+        )
+    commit = _detect_runtime_commit(rt)
+    if commit != COMMIT:
+        raise InputError(
+            "tree_data_version_mismatch",
+            f"PoB2 runtime commit {commit!r} does not match pinned commit {COMMIT!r}.",
+            "Install the pinned PoB2 runtime via: poe2-advisor setup pob2",
+        )
+    if tree_version is not None and tree_version != PINNED_TREE_VERSION:
+        raise InputError(
+            "tree_data_version_mismatch",
+            f"PoB2 runtime tree version {tree_version!r} does not match pinned tree version {PINNED_TREE_VERSION!r}.",
+            f"Install the pinned PoB2 runtime providing tree version {PINNED_TREE_VERSION}.",
+        )
+    return commit
+
+
+async def _get_index_locked() -> GameIndex:
+    global _index_cache
+    rt = runtime_dir()
+    commit = _validate_runtime_and_patch(rt)
+    if _index_cache is not None and _index_cache[0] == rt:
+        _validate_runtime_and_patch(rt, _index_cache[1].tree_version)
+        return _index_cache[1]
+    raw = await bridge.index(settings.calc_timeout)
+    idx = GameIndex.from_raw(raw, commit=commit)
+    _validate_runtime_and_patch(rt, idx.tree_version)
+    _index_cache = (rt, idx)
+    return idx
+
+
+async def _get_index() -> GameIndex:
+    rt = runtime_dir()
+    _validate_runtime_and_patch(rt)
+    if _index_cache is not None and _index_cache[0] == rt:
+        _validate_runtime_and_patch(rt, _index_cache[1].tree_version)
+        return _index_cache[1]
+    async with bridge.lock:
+        return await _get_index_locked()
+
+
+def _copy_builder_meta(dst: Build, src: Build) -> None:
+    dst.act = src.act
+    dst.bonus_points = src.bonus_points
+    dst.bonus_spirit = src.bonus_spirit
+    dst.gear_template = src.gear_template
+    dst.weapon_type = src.weapon_type
+    dst.level_band = src.level_band
+    dst.gear_customized = src.gear_customized
+    dst.enemy_level_pinned = src.enemy_level_pinned
+    dst.requested_enemy_level = src.requested_enemy_level
+    dst.manual_overrides = dict(src.manual_overrides)
+    dst.resolved_overrides = dict(src.resolved_overrides)
+
+
+def _resolve_build_class(root: ET.Element, build: Build, index: GameIndex) -> ClassInfo:
+    spec_el = active(root, "Tree", "Spec", "activeSpec", [])
+    if spec_el is not None:
+        raw_internal = spec_el.get("classInternalId")
+        if raw_internal and raw_internal.isdigit():
+            found = index.classes_by_internal_id.get(int(raw_internal))
+            if found is not None:
+                return found
+    if build.character_class:
+        found = index.classes_by_name.get(build.character_class.strip().lower())
+        if found is not None:
+            return found
+    if spec_el is not None:
+        raw_id = spec_el.get("classId")
+        if raw_id and raw_id.isdigit():
+            found = index.classes_by_id.get(int(raw_id))
+            if found is not None:
+                return found
+    raise InputError(
+        "unknown_class",
+        f"Cannot resolve character class {build.character_class!r} in pinned PoB2 data.",
+        "Load or create a build with a supported PoE2 class.",
+    )
+
+
+def _enrich_config_summary(build: Build, calc: dict, index: GameIndex, extra_defaults: list[str] | None = None) -> None:
+    summary = build.stats.config_summary
+    eff = calc.get("effective_enemy_level")
+    max_lvl = int(calc.get("max_enemy_level") or index.max_enemy_level)
+    eff_int = int(eff) if eff is not None else None
+    summary.enemy_level_pinned = build.enemy_level_pinned
+    summary.enemy_level_effective = eff_int
+    if build.enemy_level_pinned and build.requested_enemy_level is not None:
+        summary.enemy_level = build.requested_enemy_level
+        summary.enemy_level_capped = eff_int is not None and build.requested_enemy_level > max_lvl
+    else:
+        summary.enemy_level = build.level
+        summary.enemy_level_capped = bool(build.level is not None and build.level > max_lvl)
+    defaults = list(extra_defaults or [])
+    if not build.enemy_level_pinned and "enemy_level=build.level" not in defaults:
+        defaults.append("enemy_level=build.level")
+    summary.defaults_used = defaults
+
+
+def _point_budgets_from_calc(build: Build, calc: dict, index: GameIndex) -> PointBudgets:
+    counts = calc.get("counts") or {}
+    ws1 = int(counts.get("weapon_set_1_used") or 0)
+    ws2 = int(counts.get("weapon_set_2_used") or 0)
+    raw_used = int(counts.get("passive_used") or 0)
+    normal_used = max(0, raw_used - min(ws1, ws2))
+    asc_used = int(counts.get("ascendancy_used") or 0)
+    raw = index.compute_budgets(
+        level=build.level or 1,
+        passive_used=normal_used,
+        asc_used=asc_used,
+        ws1_used=ws1,
+        ws2_used=ws2,
+        act=build.act,
+        bonus_points=build.bonus_points,
+        extra_points=int(calc.get("extra_points") or 0),
+        extra_weapon_set_points=int(calc.get("extra_weapon_set_points") or 0),
+    )
+    return PointBudgets(
+        passive=PointBudget(**raw["passive"]),
+        ascendancy=PointBudget(**raw["ascendancy"]),
+        weapon_set=PointBudget(**raw["weapon_set"]),
+    )
+
+
+async def _recalc_candidate_locked(
+    candidate_xml: str,
+    index: GameIndex,
+    *,
+    base_build: Build | None = None,
+    extra_warnings: list[str] | None = None,
+    pinned_enemy_level: int | None = None,
+) -> tuple[Build, dict]:
+    if pinned_enemy_level is not None:
+        candidate_xml = ensure_pinned_enemy_level_xml(candidate_xml, pinned_enemy_level)
+    raw = await bridge.recalc(candidate_xml, settings.calc_timeout)
+    saved_xml = raw["xml"]
+    if pinned_enemy_level is not None:
+        saved_xml = ensure_pinned_enemy_level_xml(saved_xml, pinned_enemy_level)
+    calc = raw.get("calc") or {}
+    new_build = parse_build(*decode(saved_xml))
+    new_build.source = "pob_recalculated"
+    new_build.calc_meta = calc
+    if base_build is not None:
+        _copy_builder_meta(new_build, base_build)
+    if pinned_enemy_level is not None:
+        new_build.enemy_level_pinned = True
+        new_build.requested_enemy_level = pinned_enemy_level
+    if extra_warnings:
+        new_build.warnings = list(dict.fromkeys(new_build.warnings + extra_warnings))
+    return new_build, calc
 
 
 def missing(slot: str) -> Failure:
@@ -80,6 +314,7 @@ async def poe2_pob_load(code: str, slot: str = "main") -> ToolResult[Loaded]:
             code = await fetch(prefix.strip())
         xml, root, warnings = decode(code)
         build = parse_build(xml, root, warnings)
+        build.gear_customized = bool(build.equipment_slots)
     except InputError as exc:
         return ToolResult[Loaded](failure(exc))
     async with bridge.lock:
@@ -159,7 +394,10 @@ async def change_item(
                 socket_mode=socket_mode,
             )
             before = parse_build(*decode(raw["before"]))
-            after = parse_build(*decode(raw["after"]))
+            after_xml = raw["after"]
+            if apply and build.enemy_level_pinned and build.requested_enemy_level is not None:
+                after_xml = ensure_pinned_enemy_level_xml(after_xml, build.requested_enemy_level)
+            after = parse_build(*decode(after_xml))
             after.source = "pob_recalculated"
             fields = dict(
                 **metadata(after.source),
@@ -170,6 +408,8 @@ async def change_item(
                 **differences(before, after),
             )
             if apply:
+                _copy_builder_meta(after, build)
+                after.gear_customized = True
                 result = Applied(**fields, stats=after.stats)
                 slots[slot] = after
                 bridge.loaded = after
@@ -385,6 +625,720 @@ async def poe2_find_upgrades(
         return ToolResult[Upgrades](result)
     except (InputError, ValueError, TypeError, KeyError, IndexError) as exc:
         return ToolResult[Upgrades](market_failure(exc, settings.league))
+
+
+@mcp.tool()
+async def poe2_tree_lookup(query: str | int, limit: int = 50) -> ToolResult[TreeLookupResult]:
+    """Look up PoE2 passive tree nodes by name substring or exact node ID from pinned PoB2 data."""
+    try:
+        idx = await _get_index()
+        clamped = max(1, min(int(limit), 200))
+        matches, total = idx.lookup_nodes(query, limit=clamped)
+        nodes = [
+            TreeNodeSummary(
+                id=n.id,
+                name=n.name,
+                type=n.node_type,
+                stats=list(n.stats),
+                connections=list(n.connections),
+                attribute_choice=n.attribute_choice,
+                ascendancy=n.ascendancy_name,
+                options={k: list(v) for k, v in n.options.items()} if n.options else None,
+            )
+            for n in matches
+        ]
+        warnings = (
+            [f"Showing {len(nodes)} of {total} matching nodes. Refine query for exact matches."]
+            if total > len(nodes)
+            else []
+        )
+        return ToolResult[TreeLookupResult](
+            TreeLookupResult(
+                **metadata("pob_tree_data"),
+                pob_commit=idx.commit,
+                tree_version=idx.tree_version,
+                query=str(query),
+                total_matches=total,
+                nodes=nodes,
+                warnings=warnings,
+            )
+        )
+    except InputError as exc:
+        return ToolResult[TreeLookupResult](failure(exc))
+
+
+async def poe2_pob_create(
+    slot: str = "main",
+    character_class: str | None = None,
+    ascendancy: str | None = None,
+    level: int = 1,
+    name: str | None = None,
+    act: int | None = None,
+    bonus_points: int | None = None,
+    bonus_spirit: int | None = None,
+    gear_template: GearTemplateName = "act_white",
+    weapon_type: str | None = None,
+    **extra: Any,
+) -> ToolResult[Created]:
+    """Create a new PoB2 build in a named slot with optional gear template and budget overrides."""
+    cls_arg = extra.pop("class", character_class)
+    if extra:
+        return ToolResult[Created](
+            failure(
+                InputError(
+                    "invalid_arguments",
+                    f"Unexpected arguments: {', '.join(sorted(extra))}.",
+                    "Check poe2_pob_create parameters.",
+                )
+            )
+        )
+    if not cls_arg or not isinstance(cls_arg, str):
+        return ToolResult[Created](
+            failure(InputError("unknown_class", "Missing required 'class' parameter.", "Specify a PoE2 class."))
+        )
+    if level < 1 or level > 100:
+        return ToolResult[Created](
+            failure(InputError("invalid_level", f"Level must be between 1 and 100 (got {level}).", "Use 1..100."))
+        )
+    if act is not None and (act < 0 or act > 6):
+        return ToolResult[Created](
+            failure(InputError("invalid_act", f"Act must be between 0 and 6 (got {act}).", "Use 0..6."))
+        )
+    if bonus_points is not None and bonus_points < 0:
+        return ToolResult[Created](
+            failure(InputError("invalid_budget", "bonus_points must be >= 0.", "Use a non-negative integer."))
+        )
+    if bonus_spirit is not None and bonus_spirit < 0:
+        return ToolResult[Created](
+            failure(InputError("invalid_budget", "bonus_spirit must be >= 0.", "Use a non-negative integer."))
+        )
+
+    async with bridge.lock:
+        try:
+            idx = await _get_index_locked()
+            cls_info, asc_info = idx.resolve_class(cls_arg, ascendancy)
+            band = select_level_band(level) if gear_template != "none" else None
+            gear_items, resolved_weapon, resolved_band = render_template_items(
+                gear_template, weapon_type, band or 10, class_name=cls_info.name
+            )
+            root = build_empty_xml(
+                index=idx,
+                class_info=cls_info,
+                ascendancy=asc_info,
+                level=level,
+                name=name,
+                act=act,
+                bonus_spirit=bonus_spirit,
+            )
+            applied_gear_map = apply_gear_xml(root, gear_items) if gear_items else {}
+            candidate_xml = serialize_xml(root)
+            extra_warnings: list[str] = []
+            if gear_template == "none":
+                extra_warnings.append(
+                    "gear_template is 'none': stats are reference-only without equipment."
+                )
+            new_build, calc = await _recalc_candidate_locked(
+                candidate_xml, idx, extra_warnings=extra_warnings
+            )
+            if applied_gear_map:
+                verify_gear_template_applied(new_build.equipped_text, applied_gear_map)
+            new_build.act = act
+            new_build.bonus_points = bonus_points
+            new_build.bonus_spirit = bonus_spirit
+            new_build.gear_template = gear_template
+            new_build.weapon_type = resolved_weapon
+            new_build.level_band = resolved_band
+            new_build.gear_customized = False
+            new_build.enemy_level_pinned = False
+            new_build.requested_enemy_level = None
+            _enrich_config_summary(
+                new_build, calc, idx, extra_defaults=["enemy_level=build.level", "no_ailments"]
+            )
+            budgets = _point_budgets_from_calc(new_build, calc, idx)
+            slots[slot] = new_build
+            bridge.loaded = new_build
+            return ToolResult[Created](
+                Created(
+                    **metadata(new_build.source),
+                    slot=slot,
+                    **{"class": cls_info.name},
+                    ascendancy=asc_info.name if asc_info else None,
+                    level=level,
+                    name=name,
+                    points=budgets,
+                    budget_overrides=BudgetOverrides(
+                        act=act, bonus_points=bonus_points, bonus_spirit=bonus_spirit
+                    ),
+                    spirit_cap=calc.get("spirit"),
+                    gear_template=gear_template,
+                    weapon_type=resolved_weapon,
+                    level_band=resolved_band,
+                    config_summary=new_build.stats.config_summary,
+                    stats=new_build.stats,
+                    warnings=new_build.warnings,
+                )
+            )
+        except InputError as exc:
+            return ToolResult[Created](failure(exc))
+
+
+poe2_pob_create.__signature__ = inspect.Signature(
+    parameters=[
+        inspect.Parameter("slot", inspect.Parameter.POSITIONAL_OR_KEYWORD, default="main", annotation=str),
+        inspect.Parameter(
+            "character_class",
+            inspect.Parameter.KEYWORD_ONLY,
+            annotation=Annotated[str, Field(alias="class")],
+        ),
+        inspect.Parameter(
+            "ascendancy", inspect.Parameter.KEYWORD_ONLY, default=None, annotation=str | None
+        ),
+        inspect.Parameter("level", inspect.Parameter.KEYWORD_ONLY, default=1, annotation=int),
+        inspect.Parameter("name", inspect.Parameter.KEYWORD_ONLY, default=None, annotation=str | None),
+        inspect.Parameter("act", inspect.Parameter.KEYWORD_ONLY, default=None, annotation=int | None),
+        inspect.Parameter(
+            "bonus_points", inspect.Parameter.KEYWORD_ONLY, default=None, annotation=int | None
+        ),
+        inspect.Parameter(
+            "bonus_spirit", inspect.Parameter.KEYWORD_ONLY, default=None, annotation=int | None
+        ),
+        inspect.Parameter(
+            "gear_template",
+            inspect.Parameter.KEYWORD_ONLY,
+            default="act_white",
+            annotation=GearTemplateName,
+        ),
+        inspect.Parameter(
+            "weapon_type", inspect.Parameter.KEYWORD_ONLY, default=None, annotation=str | None
+        ),
+    ],
+    return_annotation=ToolResult[Created],
+)
+mcp.add_tool(
+    poe2_pob_create,
+    name="poe2_pob_create",
+    description="Create a new PoB2 build in a named slot with optional gear template and budget overrides.",
+)
+
+
+@mcp.tool()
+async def poe2_pob_set_level(
+    slot: str,
+    level: int,
+    act: int | None = None,
+    bonus_points: int | None = None,
+    bonus_spirit: int | None = None,
+) -> ToolResult[LevelUpdated]:
+    """Update build level and budget overrides; rejects if allocated normal passives exceed the new budget."""
+    if level < 1 or level > 100:
+        return ToolResult[LevelUpdated](
+            failure(InputError("invalid_level", f"Level must be between 1 and 100 (got {level}).", "Use 1..100."))
+        )
+    if act is not None and (act < 0 or act > 6):
+        return ToolResult[LevelUpdated](
+            failure(InputError("invalid_act", f"Act must be between 0 and 6 (got {act}).", "Use 0..6."))
+        )
+    if bonus_points is not None and bonus_points < 0:
+        return ToolResult[LevelUpdated](
+            failure(InputError("invalid_budget", "bonus_points must be >= 0.", "Use a non-negative integer."))
+        )
+    if bonus_spirit is not None and bonus_spirit < 0:
+        return ToolResult[LevelUpdated](
+            failure(InputError("invalid_budget", "bonus_spirit must be >= 0.", "Use a non-negative integer."))
+        )
+
+    async with bridge.lock:
+        build = slots.get(slot)
+        if build is None:
+            return ToolResult[LevelUpdated](missing(slot))
+        try:
+            idx = await _get_index_locked()
+            root = parse_xml(build.xml)
+            cls_info = _resolve_build_class(root, build, idx)
+            spec_el = active(root, "Tree", "Spec", "activeSpec", [])
+            if spec_el is not None:
+                idx.check_tree_version(spec_el.get("treeVersion"))
+                state = extract_spec_state(spec_el, cls_info, idx)
+                normal_used = len(state.normal_nodes) + max(len(state.weapon_set_1), len(state.weapon_set_2))
+            else:
+                normal_used = 0
+
+            # Precedence: explicit bonus_points > explicit act > stored slot overrides.
+            new_act = act if act is not None else build.act
+            if bonus_points is not None:
+                new_bonus_points: int | None = bonus_points
+            elif act is not None:
+                new_bonus_points = None
+            else:
+                new_bonus_points = build.bonus_points
+            new_bonus_spirit = bonus_spirit if bonus_spirit is not None else build.bonus_spirit
+
+            extra_pts = int(build.calc_meta.get("extra_points") or 0)
+            quest_pts = idx.quest_points_for(level, new_act)
+            effective_bonus = new_bonus_points if new_bonus_points is not None else quest_pts
+            passive_available = max(0, level - 1) + effective_bonus + extra_pts
+            if normal_used > passive_available:
+                raise InputError(
+                    "points_over_budget",
+                    f"Build uses {normal_used} normal passive points, exceeding budget {passive_available} at level {level}.",
+                    "Remove passive nodes first or provide a higher level/act/bonus_points.",
+                    context="set_level",
+                )
+
+            header = root.find("Build")
+            assert header is not None
+            header.set("level", str(level))
+            header.set("characterLevelAutoMode", "false")
+            if not header.get("targetVersion"):
+                header.set("targetVersion", idx.target_version)
+
+            config_set = active(root, "Config", "ConfigSet", "activeConfigSet", [])
+            if config_set is not None:
+                if act is not None or bonus_spirit is not None:
+                    apply_quest_and_spirit_config(
+                        config_set, idx, act=new_act, bonus_spirit=new_bonus_spirit
+                    )
+                if not build.enemy_level_pinned:
+                    for inp in list(config_set.findall("Input")):
+                        if inp.get("name") == "enemyLevel":
+                            config_set.remove(inp)
+
+            candidate_xml = serialize_xml(root)
+            pinned_lvl = build.requested_enemy_level if build.enemy_level_pinned else None
+            new_build, calc = await _recalc_candidate_locked(
+                candidate_xml, idx, base_build=build, pinned_enemy_level=pinned_lvl
+            )
+            new_build.act = new_act
+            new_build.bonus_points = new_bonus_points
+            new_build.bonus_spirit = new_bonus_spirit
+            extra_defaults = (
+                ["enemy_level_followed_build_level"] if not new_build.enemy_level_pinned else []
+            )
+            _enrich_config_summary(new_build, calc, idx, extra_defaults=extra_defaults)
+            budgets = _point_budgets_from_calc(new_build, calc, idx)
+            if budgets.passive.used > budgets.passive.available:
+                raise InputError(
+                    "points_over_budget",
+                    f"Build uses {budgets.passive.used} normal passive points, exceeding budget {budgets.passive.available}.",
+                    "Remove passive nodes first or adjust level/bonus_points.",
+                    context="set_level",
+                )
+            slots[slot] = new_build
+            bridge.loaded = new_build
+            return ToolResult[LevelUpdated](
+                LevelUpdated(
+                    **metadata(new_build.source),
+                    slot=slot,
+                    level=level,
+                    points=budgets,
+                    budget_overrides=BudgetOverrides(
+                        act=new_act, bonus_points=new_bonus_points, bonus_spirit=new_bonus_spirit
+                    ),
+                    spirit_cap=calc.get("spirit"),
+                    config_summary=new_build.stats.config_summary,
+                    stats=new_build.stats,
+                    warnings=new_build.warnings,
+                )
+            )
+        except InputError as exc:
+            return ToolResult[LevelUpdated](failure(exc))
+
+
+@mcp.tool()
+async def poe2_pob_set_gear_template(
+    slot: str,
+    gear_template: GearTemplateName,
+    weapon_type: str | None = None,
+    level_band: int | None = None,
+) -> ToolResult[GearTemplateApplied]:
+    """Apply an externalized leveling gear template (act_white, act_rare, or none) to the active ItemSet."""
+    async with bridge.lock:
+        build = slots.get(slot)
+        if build is None:
+            return ToolResult[GearTemplateApplied](missing(slot))
+        try:
+            idx = await _get_index_locked()
+            band = select_level_band(build.level or 1, level_band) if gear_template != "none" else None
+            effective_weapon = weapon_type or build.weapon_type
+            gear_items, resolved_weapon, resolved_band = render_template_items(
+                gear_template, effective_weapon, band or 10, class_name=build.character_class
+            )
+            root = parse_xml(build.xml)
+            header = root.find("Build")
+            if header is not None and not header.get("targetVersion"):
+                header.set("targetVersion", idx.target_version)
+            applied_gear_map = apply_gear_xml(root, gear_items)
+            candidate_xml = serialize_xml(root)
+            extra_warnings: list[str] = []
+            if build.gear_customized:
+                extra_warnings.append(
+                    "Template application overwrote individually equipped items in the active ItemSet."
+                )
+            if gear_template == "none":
+                extra_warnings.append(
+                    "gear_template is 'none': stats are reference-only without equipment."
+                )
+            pinned_lvl = build.requested_enemy_level if build.enemy_level_pinned else None
+            new_build, calc = await _recalc_candidate_locked(
+                candidate_xml,
+                idx,
+                base_build=build,
+                extra_warnings=extra_warnings,
+                pinned_enemy_level=pinned_lvl,
+            )
+            if applied_gear_map:
+                verify_gear_template_applied(new_build.equipped_text, applied_gear_map)
+            new_build.gear_template = gear_template
+            new_build.weapon_type = resolved_weapon
+            new_build.level_band = resolved_band
+            new_build.gear_customized = False
+            _enrich_config_summary(new_build, calc, idx)
+            slots[slot] = new_build
+            bridge.loaded = new_build
+            return ToolResult[GearTemplateApplied](
+                GearTemplateApplied(
+                    **metadata(new_build.source),
+                    slot=slot,
+                    gear_template=gear_template,
+                    weapon_type=resolved_weapon,
+                    level_band=resolved_band,
+                    equipped_slots=list(new_build.equipment_slots),
+                    stats=new_build.stats,
+                    warnings=new_build.warnings,
+                )
+            )
+        except InputError as exc:
+            return ToolResult[GearTemplateApplied](failure(exc))
+
+
+@mcp.tool()
+async def poe2_pob_set_config(
+    slot: str,
+    config: dict[str, Any],
+) -> ToolResult[ConfigUpdated]:
+    """Partially patch PoB2 Config inputs (enemy level, boss type, ailments, charges, rage, buffs)."""
+    async with bridge.lock:
+        build = slots.get(slot)
+        if build is None:
+            return ToolResult[ConfigUpdated](missing(slot))
+        try:
+            idx = await _get_index_locked()
+            root = parse_xml(build.xml)
+            header = root.find("Build")
+            if header is not None and not header.get("targetVersion"):
+                header.set("targetVersion", idx.target_version)
+            pinned, req_enemy_lvl, cfg_warnings = apply_config_xml(
+                root, config, idx, currently_pinned=build.enemy_level_pinned
+            )
+            candidate_xml = serialize_xml(root)
+            new_build, calc = await _recalc_candidate_locked(
+                candidate_xml,
+                idx,
+                base_build=build,
+                extra_warnings=cfg_warnings,
+                pinned_enemy_level=req_enemy_lvl if pinned else None,
+            )
+            new_build.enemy_level_pinned = pinned
+            new_build.requested_enemy_level = req_enemy_lvl
+            _enrich_config_summary(new_build, calc, idx)
+            slots[slot] = new_build
+            bridge.loaded = new_build
+            return ToolResult[ConfigUpdated](
+                ConfigUpdated(
+                    **metadata(new_build.source),
+                    slot=slot,
+                    config_summary=new_build.stats.config_summary,
+                    stats=new_build.stats,
+                    warnings=new_build.warnings,
+                )
+            )
+        except InputError as exc:
+            return ToolResult[ConfigUpdated](failure(exc))
+
+
+@mcp.tool()
+async def poe2_pob_set_skills(
+    slot: str,
+    skill_groups: list[SkillGroupInput],
+    main_skill_group: str | None = None,
+) -> ToolResult[SkillsUpdated]:
+    """Replace active SkillSet groups, synchronize main skill & FullDPS, and report Spirit reservation."""
+    async with bridge.lock:
+        build = slots.get(slot)
+        if build is None:
+            return ToolResult[SkillsUpdated](missing(slot))
+        try:
+            idx = await _get_index_locked()
+            root = parse_xml(build.xml)
+            header = root.find("Build")
+            if header is not None and not header.get("targetVersion"):
+                header.set("targetVersion", idx.target_version)
+            raw_groups = [
+                g.model_dump() if isinstance(g, SkillGroupInput) else dict(g)
+                for g in skill_groups
+            ]
+            group_idx, group_label, skill_name, selection_method, skill_warnings = apply_skills_xml(
+                root,
+                raw_groups,
+                main_skill_group,
+                build.level or 1,
+                idx,
+                active_weapon_set=build.weapon_set,
+            )
+            candidate_xml = serialize_xml(root)
+            pinned_lvl = build.requested_enemy_level if build.enemy_level_pinned else None
+            new_build, calc = await _recalc_candidate_locked(
+                candidate_xml,
+                idx,
+                base_build=build,
+                extra_warnings=skill_warnings,
+                pinned_enemy_level=pinned_lvl,
+            )
+            _enrich_config_summary(new_build, calc, idx)
+
+            spirit_cap = calc.get("spirit")
+            spirit_reserved = calc.get("spirit_reserved")
+            spirit_unreserved = calc.get("spirit_unreserved")
+            if spirit_reserved is None and spirit_cap is not None and spirit_unreserved is not None:
+                spirit_reserved = spirit_cap - spirit_unreserved
+            over_cap = bool(
+                spirit_reserved is not None and spirit_cap is not None and spirit_reserved > spirit_cap
+            )
+            if over_cap:
+                new_build.warnings.append(
+                    f"Spirit reservation ({spirit_reserved}) exceeds spirit cap ({spirit_cap})."
+                )
+            slots[slot] = new_build
+            bridge.loaded = new_build
+            return ToolResult[SkillsUpdated](
+                SkillsUpdated(
+                    **metadata(new_build.source),
+                    slot=slot,
+                    main_skill=MainSkillInfo(
+                        group_label=group_label,
+                        group_index=group_idx,
+                        skill_name=skill_name or new_build.stats.config_summary.main_skill,
+                        selection_method=selection_method,  # type: ignore[arg-type]
+                    ),
+                    spirit=SpiritSummary(
+                        reserved=spirit_reserved,
+                        cap=spirit_cap,
+                        unreserved=spirit_unreserved,
+                        over_cap=over_cap,
+                    ),
+                    stats=new_build.stats,
+                    warnings=new_build.warnings,
+                )
+            )
+        except InputError as exc:
+            return ToolResult[SkillsUpdated](failure(exc))
+
+
+@mcp.tool()
+async def poe2_pob_set_tree(
+    slot: str,
+    nodes: list[int],
+    mode: Literal["replace", "add", "remove"] = "replace",
+    node_overrides: dict[str, Literal["str", "dex", "int"]] | None = None,
+    cascade: bool = False,
+) -> ToolResult[TreeUpdated]:
+    """Edit normal passive tree nodes (replace/add/remove) with connectivity, budget, and attribute override resolution."""
+    async with bridge.lock:
+        build = slots.get(slot)
+        if build is None:
+            return ToolResult[TreeUpdated](missing(slot))
+        try:
+            idx = await _get_index_locked()
+            root = parse_xml(build.xml)
+            header = root.find("Build")
+            if header is not None and not header.get("targetVersion"):
+                header.set("targetVersion", idx.target_version)
+            spec_el = active(root, "Tree", "Spec", "activeSpec", [])
+            if spec_el is None:
+                raise InputError(
+                    "tree_data_version_mismatch",
+                    "Build has no active passive tree Spec.",
+                    "Recreate the build with poe2_pob_create or load a full PoB2 export.",
+                )
+            idx.check_tree_version(spec_el.get("treeVersion"))
+            cls_info = _resolve_build_class(root, build, idx)
+            state = extract_spec_state(spec_el, cls_info, idx)
+            weapon_set_blocked = state.weapon_set_1 | state.weapon_set_2
+
+            plan = apply_tree_op(
+                current_normal=state.normal_nodes,
+                target_nodes=nodes,
+                mode=mode,
+                cascade=cascade,
+                class_info=cls_info,
+                index=idx,
+                blocked_nodes=weapon_set_blocked,
+            )
+
+            # Budget validation for normal passives before touching PoB2.
+            normal_used = len(plan.normal_nodes) + max(len(state.weapon_set_1), len(state.weapon_set_2))
+            extra_pts = int(build.calc_meta.get("extra_points") or 0)
+            quest_pts = idx.quest_points_for(build.level or 1, build.act)
+            effective_bonus = build.bonus_points if build.bonus_points is not None else quest_pts
+            passive_available = max(0, (build.level or 1) - 1) + effective_bonus + extra_pts
+            if normal_used > passive_available:
+                raise InputError(
+                    "points_over_budget",
+                    f"Resulting tree requires {normal_used} normal passive points, exceeding budget {passive_available}.",
+                    "Reduce nodes or increase level/act/bonus_points.",
+                    context="set_tree",
+                )
+
+            explicit_overrides = validate_node_overrides(node_overrides, plan.normal_nodes, idx)
+            # Carry forward previously manual overrides in add/remove modes for still-allocated nodes.
+            if mode == "replace":
+                manual_map: dict[int, AttrName] = dict(explicit_overrides)
+            else:
+                manual_map = {
+                    nid: attr  # type: ignore[misc]
+                    for nid, attr in build.manual_overrides.items()
+                    if nid in plan.normal_nodes and idx.nodes[nid].attribute_choice
+                }
+                # Also preserve imported XML overrides if not already marked auto.
+                for nid, attr in state.existing_overrides.items():
+                    if (
+                        nid in plan.normal_nodes
+                        and nid not in manual_map
+                        and nid not in build.resolved_overrides
+                        and idx.nodes[nid].attribute_choice
+                    ):
+                        manual_map[nid] = attr
+                manual_map.update(explicit_overrides)
+
+            preserved_set = set(state.preserved_non_normal)
+            preserved_overrides: dict[int, AttrName] = {
+                nid: attr
+                for nid, attr in state.existing_overrides.items()
+                if nid in preserved_set
+            }
+
+            # Pass 1: resolve initial overrides (manual + class primary for auto) and recalc.
+            pass1_overrides = resolve_auto_overrides(
+                allocated_normal=plan.normal_nodes,
+                manual_overrides=manual_map,
+                class_info=cls_info,
+                index=idx,
+            )
+            apply_tree_xml(
+                root,
+                class_info=cls_info,
+                normal_nodes=plan.normal_nodes,
+                preserved_non_normal=state.preserved_non_normal,
+                overrides=pass1_overrides,
+                index=idx,
+                preserved_overrides=preserved_overrides,
+            )
+            candidate_xml = serialize_xml(root)
+            pinned_lvl = build.requested_enemy_level if build.enemy_level_pinned else None
+            new_build, calc = await _recalc_candidate_locked(
+                candidate_xml, idx, base_build=build, pinned_enemy_level=pinned_lvl
+            )
+
+            # Pass 2: if there are auto-assigned attribute nodes, check real PoB2 ReqStr/ReqDex/ReqInt
+            # and re-allocate auto nodes to cover deficits before filling class primary attribute.
+            final_overrides = pass1_overrides
+            has_auto = any(is_auto for _, is_auto in pass1_overrides.values())
+            if has_auto:
+                cur_attrs: dict[AttrName, float] = {
+                    "str": float(calc.get("str") or 0.0),
+                    "dex": float(calc.get("dex") or 0.0),
+                    "int": float(calc.get("int") or 0.0),
+                }
+                req_attrs: dict[AttrName, float] = {
+                    "str": float(calc.get("req_str") or 0.0),
+                    "dex": float(calc.get("req_dex") or 0.0),
+                    "int": float(calc.get("req_int") or 0.0),
+                }
+                prev_auto = {nid: attr for nid, (attr, is_auto) in pass1_overrides.items() if is_auto}
+                pass2_overrides = resolve_auto_overrides(
+                    allocated_normal=plan.normal_nodes,
+                    manual_overrides=manual_map,
+                    class_info=cls_info,
+                    index=idx,
+                    current_attrs=cur_attrs,
+                    required_attrs=req_attrs,
+                    prev_auto_assignment=prev_auto,
+                )
+                if pass2_overrides != pass1_overrides:
+                    final_overrides = pass2_overrides
+                    root2 = parse_xml(candidate_xml)
+                    apply_tree_xml(
+                        root2,
+                        class_info=cls_info,
+                        normal_nodes=plan.normal_nodes,
+                        preserved_non_normal=state.preserved_non_normal,
+                        overrides=final_overrides,
+                        index=idx,
+                        preserved_overrides=preserved_overrides,
+                    )
+                    new_build, calc = await _recalc_candidate_locked(
+                        serialize_xml(root2), idx, base_build=build, pinned_enemy_level=pinned_lvl
+                    )
+
+            # Verify PoB2 saved XML retained all expected normal/preserved nodes and overrides.
+            saved_root = parse_xml(new_build.xml)
+            saved_spec = active(saved_root, "Tree", "Spec", "activeSpec", [])
+            if saved_spec is None:
+                raise InputError(
+                    "pob_calc_failed",
+                    "PoB2 saved XML is missing the active passive Spec.",
+                    "Check tree validity and retry.",
+                )
+            saved_state = extract_spec_state(saved_spec, cls_info, idx)
+            expected_overrides: dict[int, AttrName] = dict(preserved_overrides)
+            for nid, (attr, _) in final_overrides.items():
+                expected_overrides[nid] = attr
+            if (
+                saved_state.normal_nodes != plan.normal_nodes
+                or saved_state.weapon_set_1 != state.weapon_set_1
+                or saved_state.weapon_set_2 != state.weapon_set_2
+                or not preserved_set.issubset(set(saved_state.preserved_non_normal))
+                or any(saved_state.existing_overrides.get(nid) != attr for nid, attr in expected_overrides.items())
+            ):
+                raise InputError(
+                    "tree_disconnected",
+                    "PoB2 dropped one or more passive nodes or attribute overrides during tree recalculation.",
+                    "Ensure all normal and weapon-set nodes remain connected to the tree.",
+                )
+
+            new_build.manual_overrides = dict(manual_map)
+            new_build.resolved_overrides = dict(final_overrides)
+            _enrich_config_summary(new_build, calc, idx)
+            budgets = _point_budgets_from_calc(new_build, calc, idx)
+            if budgets.passive.used > budgets.passive.available:
+                raise InputError(
+                    "points_over_budget",
+                    f"Resulting tree requires {budgets.passive.used} normal passive points, exceeding budget {budgets.passive.available}.",
+                    "Reduce nodes or increase level/act/bonus_points.",
+                    context="set_tree",
+                )
+
+            slots[slot] = new_build
+            bridge.loaded = new_build
+            overrides_out = {
+                str(nid): NodeOverrideEntry(attr=attr, auto=is_auto)
+                for nid, (attr, is_auto) in sorted(final_overrides.items())
+            }
+            return ToolResult[TreeUpdated](
+                TreeUpdated(
+                    **metadata(new_build.source),
+                    slot=slot,
+                    points=budgets,
+                    allocated_count=len(plan.normal_nodes),
+                    node_overrides=overrides_out,
+                    path_nodes_added=plan.path_nodes_added,
+                    nodes_cascade_removed=plan.nodes_cascade_removed,
+                    stats=new_build.stats,
+                    warnings=new_build.warnings,
+                )
+            )
+        except InputError as exc:
+            return ToolResult[TreeUpdated](failure(exc))
 
 
 def main() -> None:

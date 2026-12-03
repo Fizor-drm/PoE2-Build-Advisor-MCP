@@ -2,18 +2,49 @@
 
 import base64
 import binascii
+import re
 import zlib
 from xml.etree import ElementTree as ET
 
 MAX_XML = 10 * 1024**2
 MAX_CODE = 2 * 1024**2
 
+_XML_TAG_RE = re.compile(r"<(?:[A-Za-z_][\w:.-]*)(?:\s+[^<>]*)?>", re.DOTALL)
+_XML_ATTR_RE = re.compile(r"""(\s+[A-Za-z_][\w:.-]*\s*=\s*)(["'])(.*?)\2""", re.DOTALL)
+
+
+def preserve_attr_newlines(xml: str) -> str:
+    """Escape raw newlines inside XML tag attributes as &#10; so ElementTree preserves multiline customMods."""
+    if "\n" not in xml and "\r" not in xml:
+        return xml
+
+    def _fix_attr(match: re.Match[str]) -> str:
+        prefix, quote, val = match.group(1), match.group(2), match.group(3)
+        if "\n" not in val and "\r" not in val:
+            return match.group(0)
+        escaped = val.replace("\r\n", "\n").replace("\r", "\n").replace("\n", "&#10;")
+        return f"{prefix}{quote}{escaped}{quote}"
+
+    def _fix_tag(match: re.Match[str]) -> str:
+        tag = match.group(0)
+        if "\n" not in tag and "\r" not in tag:
+            return tag
+        return _XML_ATTR_RE.sub(_fix_attr, tag)
+
+    return _XML_TAG_RE.sub(_fix_tag, xml)
+
+
+def parse_xml(xml: str) -> ET.Element:
+    """Parse PoB2 XML while preserving raw newlines inside attributes (e.g. Config customMods)."""
+    return ET.fromstring(preserve_attr_newlines(xml))
+
 
 class InputError(ValueError):
-    def __init__(self, code: str, detail: str, hint: str):
+    def __init__(self, code: str, detail: str, hint: str, context: str | None = None):
         super().__init__(detail)
         self.code = code
         self.hint = hint
+        self.context = context
 
 
 def too_large(limit: int) -> InputError:
@@ -49,7 +80,7 @@ def decode(value: str) -> tuple[str, ET.Element, list[str]]:
             xml = raw.decode("utf-8-sig")
         if "<!DOCTYPE" in xml or "\x00" in xml:
             raise ValueError("Unsupported XML declaration or encoding")
-        root = ET.fromstring(xml)
+        root = parse_xml(xml)
         if root.tag != "PathOfBuilding2" or root.find("Build") is None:
             raise ValueError("Missing PoB2 build")
     except InputError:

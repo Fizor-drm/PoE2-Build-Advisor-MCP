@@ -41,6 +41,22 @@ Muse の stdio サーバー設定例。最初の引数に続くパスをプロ�
 | `poe2_price_check` | ユニーク名またはアイテムテキストを指定する。分位点は実際に取得した価格順の出品サンプルが対象。ユニークの7日傾向は poe2scout の日次履歴。ベース種別による照合時は対象範囲を warnings で知らせる。 |
 | `poe2_find_upgrades` | 部位、予算、目的、任意の `required_filters`・`keep_mods` で最大20候補を評価する。`by_score` と `by_gain` に順位を返す。 |
 
+### ビルド作成・編集（v0.2.2 Phase A）
+
+以下のツールは固定版 PoB2 ランタイムで動く。新規ビルドは `poe2_pob_create` で名前付きスロットに作り、編集後は既存の `poe2_pob_export` でコードを書き出す。最適化とレベル帯の一括 export は未対応。
+
+| ツール | 主な指定 |
+|---|---|
+| `poe2_pob_create` | `class`（例: `Witch`）、`slot`、`level`、任意の `ascendancy`・`act`・`bonus_points`・`bonus_spirit`。既定の装備は `act_white`。 |
+| `poe2_pob_set_level` | `slot`、`level` と任意の `act`・`bonus_points`。割り当て済みツリーが予算を超える場合は変更を拒否する。 |
+| `poe2_pob_set_gear_template` | `gear_template` は `act_white` / `act_rare` / `none`。`weapon_type` と `level_band`（10 / 25 / 45 / 65）は任意。初案の装備と mod は [テンプレート JSON](src/poe2_advisor/builder/gear_templates.json) で調整できる。 |
+| `poe2_pob_set_config` | `config` の指定項目だけ更新する。例: `{"enemy_level":65,"enemy_type":"boss","shocked":true}`。レベル明示で固定し、`enemy_level: null` で解除する。PoB2 の上限に達した場合は指定値と実効値を返す。 |
+| `poe2_pob_set_skills` | `skill_groups` を丸ごと差し替える。各グループは `label` と `gems`（`name`・`level`・`quality`・`enabled`）を持つ。`main_skill_group` はグループのラベル。 |
+| `poe2_pob_set_tree` | `nodes` と `mode`（`replace` / `add` / `remove`）。`add` は最短経路を補完し、`remove` による孤立は既定で拒否する。属性選択には `node_overrides`（例: `{"56216":"str"}`）。 |
+| `poe2_tree_lookup` | `query` にノード名の一部または ID を指定。固定データの版と出所、効果、隣接、属性選択可否を返す。 |
+
+[Windows デスクトップ版での照合結果](docs/phase-a-windows-verification-ja.md)
+
 例えば load 後に、次の引数で Boots の候補を比較できる。現在装備に指定 mod がなければ理由を返す。
 
 ```json
