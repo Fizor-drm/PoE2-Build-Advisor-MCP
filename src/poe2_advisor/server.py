@@ -1,10 +1,8 @@
 import asyncio
-import base64
 import copy
 import inspect
 import re
 import sys
-import zlib
 from collections import Counter
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -33,6 +31,8 @@ from .builder import (
     DEFAULT_MAX_SECONDS,
     EVALUATION_MODE,
     MAX_EVAL_NEIGHBORS_RECALCS,
+    MAX_LABEL_LENGTH,
+    MAX_SNAPSHOTS,
     AttrName,
     ClassInfo,
     EvaluatedTree,
@@ -43,6 +43,7 @@ from .builder import (
     JobManager,
     OptimizationJob,
     OptimizeMethod,
+    SnapshotStore,
     SpecTreeState,
     TreeEvaluator,
     TreeObjective,
@@ -55,8 +56,11 @@ from .builder import (
     apply_tree_xml,
     build_constraint_spec,
     build_empty_xml,
+    capture_build_snapshot,
     compute_frontier,
     default_campaign_penalty,
+    diff_snapshots,
+    encode_pob_code,
     ensure_pinned_enemy_level_xml,
     evaluate_neighbors,
     extract_spec_state,
@@ -66,10 +70,12 @@ from .builder import (
     run_tree_optimization,
     select_level_band,
     serialize_xml,
+    snapshot_to_created_result,
+    snapshot_to_progression_entry,
     validate_node_overrides,
     verify_gear_template_applied,
 )
-from .codec import MAX_CODE, InputError, decode, parse_xml, too_large
+from .codec import MAX_CODE, MAX_XML, InputError, decode, parse_xml, too_large
 from .fetcher import fetch
 from .items import differences, normalize
 from .market import Filter, Objective, base_name, price_guard, search, weapon_category
@@ -105,9 +111,11 @@ from .results import (
     PathSummaryEntry,
     PointBudget,
     PointBudgets,
+    ProgressionExported,
     SkillGroupInput,
     SkillsUpdated,
     SkippedNeighbor,
+    SnapshotCreated,
     SpiritSummary,
     ToolResult,
     TreeInfoResult,
@@ -129,11 +137,13 @@ async def lifespan(_server):
     finally:
         await jobs.shutdown()
         await bridge.close()
+        snapshot_store.clear()
 
 
 mcp = FastMCP("poe2-advisor", lifespan=lifespan)
 settings = read_settings()
 slots: dict[str, Build] = {}
+snapshot_store = SnapshotStore(max_snapshots=MAX_SNAPSHOTS)
 _index_cache: tuple[Path, GameIndex] | None = None
 
 
@@ -509,8 +519,13 @@ def poe2_pob_export(slot: str = "main", format: Literal["code", "xml"] = "code")
     if build is None:
         return ToolResult[Exported](missing(slot))
     value = build.xml
-    if format == "code":
-        value = base64.urlsafe_b64encode(zlib.compress(value.encode("utf-8"))).decode("ascii")
+    try:
+        if format == "code":
+            value = encode_pob_code(value)
+        elif len(value.encode("utf-8")) > MAX_XML:
+            raise too_large(MAX_XML)
+    except InputError as exc:
+        return ToolResult[Exported](failure(exc))
     return ToolResult[Exported](
         Exported(**metadata(build.source), slot=slot, format=format, warnings=[], **{format: value})
     )
@@ -2391,6 +2406,136 @@ async def poe2_pob_optimize_cancel(job_id: str) -> ToolResult[OptimizeCancelled]
             state=job.state,
             evaluated_count=job.evaluated_count,
             best_available=job.outcome is not None or job.best_stats is not None,
+            warnings=warnings,
+        )
+    )
+
+
+@mcp.tool()
+async def poe2_pob_snapshot(slot: str, label: str) -> ToolResult[SnapshotCreated]:
+    """Capture an immutable progression snapshot of a slot's committed build state into a separate store (max 32)."""
+    if not isinstance(label, str) or not label.strip():
+        return ToolResult[SnapshotCreated](
+            failure(
+                InputError(
+                    "invalid_arguments",
+                    "label must be a non-empty string.",
+                    "Provide a descriptive snapshot label such as 'Lv14 Act2開始'.",
+                    context="snapshot",
+                )
+            )
+        )
+    if len(label) > MAX_LABEL_LENGTH:
+        return ToolResult[SnapshotCreated](
+            failure(
+                InputError(
+                    "invalid_arguments",
+                    f"label must be at most {MAX_LABEL_LENGTH} characters (got {len(label)}).",
+                    f"Shorten label to {MAX_LABEL_LENGTH} characters or fewer.",
+                    context="snapshot",
+                )
+            )
+        )
+    async with bridge.lock:
+        build = slots.get(slot)
+        if build is None:
+            return ToolResult[SnapshotCreated](missing(slot))
+        try:
+            snapshot_store.ensure_capacity()
+            idx = await _get_index_locked()
+            root = parse_xml(build.xml)
+            spec_el = active(root, "Tree", "Spec", "activeSpec", [])
+            if spec_el is None:
+                raise InputError(
+                    "tree_data_version_mismatch",
+                    "Build has no active passive tree Spec.",
+                    "Recreate the build with poe2_pob_create or load a full PoB2 export.",
+                )
+            idx.check_tree_version(spec_el.get("treeVersion"))
+            cls_info = _resolve_build_class(root, build, idx)
+            state = extract_spec_state(spec_el, cls_info, idx)
+            budgets = _point_budgets_for_state(build, state, idx)
+            snapshot_id = snapshot_store.peek_next_id()
+            snap = capture_build_snapshot(
+                snapshot_id=snapshot_id,
+                label=label,
+                slot=slot,
+                patch=settings.patch,
+                league=settings.league,
+                build=build,
+                root=root,
+                class_info=cls_info,
+                spec_state=state,
+                points=budgets,
+                index=idx,
+            )
+            stored_count = snapshot_store.add(snap)
+        except InputError as exc:
+            return ToolResult[SnapshotCreated](failure(exc))
+
+    return ToolResult[SnapshotCreated](
+        snapshot_to_created_result(
+            snap,
+            stored_count=stored_count,
+            max_snapshots=snapshot_store.max_snapshots,
+        )
+    )
+
+
+@mcp.tool()
+def poe2_pob_export_progression(snapshots: list[str]) -> ToolResult[ProgressionExported]:
+    """Export ordered snapshots as PoB2 share codes with typed tree, override, skill, template, and stat diffs."""
+    try:
+        ordered = snapshot_store.get_many(list(snapshots))
+        entries = [snapshot_to_progression_entry(snap) for snap in ordered]
+    except InputError as exc:
+        return ToolResult[ProgressionExported](failure(exc))
+
+    diffs = [diff_snapshots(ordered[i], ordered[i + 1]) for i in range(len(ordered) - 1)]
+
+    warnings: list[str] = []
+
+    unique_patches = list(dict.fromkeys(snap.patch for snap in ordered))
+    if len(unique_patches) == 1:
+        top_patch = unique_patches[0]
+    else:
+        top_patch = "mixed"
+        warnings.append(
+            f"Snapshots have mixed patches ({', '.join(unique_patches)}); inspect each snapshot's patch field."
+        )
+
+    unique_leagues = list(dict.fromkeys(snap.league for snap in ordered))
+    if len(unique_leagues) == 1:
+        top_league = unique_leagues[0]
+    else:
+        top_league = "mixed"
+        warnings.append(
+            f"Snapshots have mixed leagues ({', '.join(unique_leagues)}); inspect each snapshot's league field."
+        )
+
+    unique_sources = list(dict.fromkeys(snap.source for snap in ordered))
+    if len(unique_sources) == 1:
+        top_source = unique_sources[0]
+    else:
+        top_source = "mixed"
+        warnings.append(
+            f"Snapshots have mixed stat sources ({', '.join(unique_sources)}); inspect each snapshot's source field."
+        )
+
+    classes = list(dict.fromkeys(snap.character_class for snap in ordered))
+    if len(classes) > 1:
+        warnings.append(
+            f"Snapshots span multiple character classes ({', '.join(classes)})."
+        )
+
+    return ToolResult[ProgressionExported](
+        ProgressionExported(
+            patch=top_patch,
+            league=top_league,
+            source=top_source,
+            snapshot_ids=[snap.snapshot_id for snap in ordered],
+            snapshots=entries,
+            diffs=diffs,
             warnings=warnings,
         )
     )

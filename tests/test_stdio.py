@@ -38,6 +38,8 @@ def test_structured_stdio_session():
                 "poe2_pob_optimize_status",
                 "poe2_pob_optimize_result",
                 "poe2_pob_optimize_cancel",
+                "poe2_pob_snapshot",
+                "poe2_pob_export_progression",
             }
             assert all(tool.outputSchema for tool in tools)
             create_tool = next(tool for tool in tools if tool.name == "poe2_pob_create")
@@ -58,6 +60,12 @@ def test_structured_stdio_session():
             assert missing_res.structuredContent["error"] == "job_not_found"
             missing_cancel = await client.call_tool("poe2_pob_optimize_cancel", {"job_id": "nonexistent"})
             assert missing_cancel.structuredContent["error"] == "job_not_found"
+            missing_snap = await client.call_tool("poe2_pob_snapshot", {"slot": "empty", "label": "Lv10"})
+            assert missing_snap.structuredContent["error"] == "slot_not_loaded"
+            empty_prog = await client.call_tool("poe2_pob_export_progression", {"snapshots": []})
+            assert empty_prog.structuredContent["error"] == "invalid_arguments"
+            missing_prog = await client.call_tool("poe2_pob_export_progression", {"snapshots": ["snap_missing"]})
+            assert missing_prog.structuredContent["error"] == "snapshot_not_found"
             xml = '<PathOfBuilding2><Build><PlayerStat stat="Life" value="1234"/></Build></PathOfBuilding2>'
             loaded = await client.call_tool("poe2_pob_load", {"code": xml})
             assert loaded.structuredContent["ok"]
@@ -105,5 +113,14 @@ def test_structured_stdio_session():
                 assert res.structuredContent["ok"] is True
                 assert res.structuredContent["optimality"] == "best_of_evaluated"
                 assert res.structuredContent["pareto_note"] == "byproduct_of_search"
+                snap = await client.call_tool("poe2_pob_snapshot", {"slot": "stdio_w", "label": "Lv10 Start"})
+                assert snap.structuredContent["ok"] is True
+                assert snap.structuredContent["gear_template"] == "none"
+                snap_id = snap.structuredContent["snapshot_id"]
+                prog = await client.call_tool("poe2_pob_export_progression", {"snapshots": [snap_id]})
+                assert prog.structuredContent["ok"] is True
+                assert prog.structuredContent["snapshot_ids"] == [snap_id]
+                assert prog.structuredContent["diffs"] == []
+                assert prog.structuredContent["snapshots"][0]["code"]
 
     asyncio.run(exercise())

@@ -393,6 +393,227 @@ class OptimizeCancelled(Success):
     best_available: bool
 
 
+class TreeNodeRef(BaseModel):
+    id: int
+    name: str
+    type: str
+
+
+NodeScope = Literal["normal", "weapon_set_1", "weapon_set_2", "weapon_set_both", "other"]
+
+
+class NodeScopeChange(BaseModel):
+    node_id: int
+    name: str
+    type: str
+    before_scope: NodeScope
+    after_scope: NodeScope
+
+
+class SnapshotNodeOverrideEntry(BaseModel):
+    attr: Literal["str", "dex", "int"]
+    auto: bool | None
+
+
+class SkillGemSnapshot(BaseModel):
+    name: str | None
+    level: int | None
+    quality: int | None
+    enabled: bool
+
+
+class SkillGroupSnapshot(BaseModel):
+    index: int
+    label: str
+    enabled: bool
+    is_main: bool
+    main_active_skill_index: int | None = None
+    weapon_set: Literal[1, 2] | None = None
+    slot: str | None = None
+    gems: list[SkillGemSnapshot]
+
+
+class MainSkillSnapshot(BaseModel):
+    group_index: int | None
+    group_label: str | None
+    group_occurrence: int | None = None
+    main_active_skill_index: int | None = None
+    skill_name: str | None
+
+
+class SkillGemChange(BaseModel):
+    name: str | None
+    before: SkillGemSnapshot
+    after: SkillGemSnapshot
+
+
+class SkillGroupDiff(BaseModel):
+    label: str
+    before: SkillGroupSnapshot
+    after: SkillGroupSnapshot
+    main_changed: bool
+    main_active_skill_changed: bool = False
+    enabled_changed: bool
+    weapon_set_changed: bool
+    gem_order_changed: bool = False
+    gems_added: list[SkillGemSnapshot]
+    gems_removed: list[SkillGemSnapshot]
+    gems_changed: list[SkillGemChange]
+
+
+class SkillsDiff(BaseModel):
+    changed: bool
+    main_skill_changed: bool
+    group_order_changed: bool = False
+    main_skill_before: MainSkillSnapshot
+    main_skill_after: MainSkillSnapshot
+    groups_added: list[SkillGroupSnapshot]
+    groups_removed: list[SkillGroupSnapshot]
+    groups_modified: list[SkillGroupDiff]
+
+
+class NodeOverrideChange(BaseModel):
+    node_id: int
+    name: str
+    before: SnapshotNodeOverrideEntry | None
+    after: SnapshotNodeOverrideEntry | None
+    change_type: Literal["added", "removed", "attr_changed", "auto_changed", "attr_and_auto_changed"]
+
+
+class ConfigFieldChange(BaseModel):
+    before: Any
+    after: Any
+
+
+class StatDelta(BaseModel):
+    before: float | None
+    after: float | None
+    delta: float | None
+    status: Literal["changed", "unchanged", "unknown_before", "unknown_after", "unknown_both"]
+
+
+class StatsDiff(BaseModel):
+    full_dps: StatDelta
+    total_ehp: StatDelta
+    life: StatDelta
+    energy_shield: StatDelta
+    mana: StatDelta
+    spirit: StatDelta
+    spirit_unreserved: StatDelta
+    armour: StatDelta
+    evasion: StatDelta
+    block: StatDelta
+    movement_speed: StatDelta
+    crit_chance: StatDelta
+    crit_multi: StatDelta
+    resistances: dict[str, StatDelta]
+    max_hit: dict[str, StatDelta]
+    max_hit_by_element: dict[str, StatDelta]
+    unknown_fields: list[str]
+
+
+class SnapshotCreated(Success):
+    model_config = ConfigDict(populate_by_name=True)
+
+    snapshot_id: str
+    label: str
+    stored_count: int
+    max_snapshots: int = 32
+    character_class: str = Field(alias="class")
+    ascendancy: str | None
+    level: int | None
+    act: int | None
+    budget_overrides: BudgetOverrides
+    tree_version: str
+    points: PointBudgets
+    allocated_count: int
+    weapon_set_1_nodes: list[TreeNodeRef]
+    weapon_set_2_nodes: list[TreeNodeRef]
+    node_overrides: dict[str, SnapshotNodeOverrideEntry]
+    gear_template: str | None
+    weapon_type: str | None
+    level_band: int | None
+    gear_customized: bool | None
+    main_skill: MainSkillSnapshot
+    skill_groups: list[SkillGroupSnapshot]
+    config_summary: ConfigSummary
+    config_placeholders: dict[str, bool | float | str]
+    stats: Stats
+
+
+class ProgressionSnapshotEntry(BaseModel):
+    model_config = ConfigDict(populate_by_name=True)
+
+    snapshot_id: str
+    label: str
+    slot: str
+    patch: str
+    league: str
+    source: str
+    code: str
+    character_class: str = Field(alias="class")
+    ascendancy: str | None
+    level: int | None
+    act: int | None
+    budget_overrides: BudgetOverrides
+    tree_version: str
+    points: PointBudgets
+    allocated_nodes: list[TreeNodeRef]
+    weapon_set_1_nodes: list[TreeNodeRef]
+    weapon_set_2_nodes: list[TreeNodeRef]
+    node_overrides: dict[str, SnapshotNodeOverrideEntry]
+    gear_template: str | None
+    weapon_type: str | None
+    level_band: int | None
+    gear_customized: bool | None
+    main_skill: MainSkillSnapshot
+    skill_groups: list[SkillGroupSnapshot]
+    config_summary: ConfigSummary
+    config_placeholders: dict[str, bool | float | str]
+    stats: Stats
+    warnings: list[str]
+
+
+class ProgressionDiff(BaseModel):
+    from_snapshot_id: str
+    from_label: str
+    from_slot: str
+    from_source: str
+    to_snapshot_id: str
+    to_label: str
+    to_slot: str
+    to_source: str
+    level_before: int | None
+    level_after: int | None
+    level_delta: int | None
+    act_before: int | None
+    act_after: int | None
+    gear_template_before: str | None
+    gear_template_after: str | None
+    weapon_type_before: str | None
+    weapon_type_after: str | None
+    level_band_before: int | None
+    level_band_after: int | None
+    gear_template_changed: bool
+    nodes_added: list[TreeNodeRef]
+    nodes_removed: list[TreeNodeRef]
+    nodes_moved: list[NodeScopeChange]
+    node_overrides_changed: list[NodeOverrideChange]
+    skills: SkillsDiff
+    config_changed: bool
+    config_changes: dict[str, ConfigFieldChange]
+    config_placeholder_changes: dict[str, ConfigFieldChange]
+    stats: StatsDiff
+
+
+class ProgressionExported(Metadata):
+    ok: Literal[True] = True
+    snapshot_ids: list[str]
+    snapshots: list[ProgressionSnapshotEntry]
+    diffs: list[ProgressionDiff]
+    warnings: list[str]
+
+
 class ToolResult[T: BaseModel](RootModel[T | Failure]):
     # The MCP output schema must describe a JSON object for both branches.
     model_config = ConfigDict(json_schema_extra={"type": "object"})

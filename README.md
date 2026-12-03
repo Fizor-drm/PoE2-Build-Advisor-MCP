@@ -43,7 +43,7 @@ Muse の stdio サーバー設定例。最初の引数に続くパスをプロ�
 
 ### ビルド作成・編集（v0.2.2 Phase A）
 
-以下のツールは固定版 PoB2 ランタイムで動く。新規ビルドは `poe2_pob_create` で名前付きスロットに作り、編集後は既存の `poe2_pob_export` でコードを書き出す。レベル帯の一括 export（Phase C）は未対応。
+以下のツールは固定版 PoB2 ランタイムで動く。新規ビルドは `poe2_pob_create` で名前付きスロットに作り、単体書き出しは既存の `poe2_pob_export`、レベル帯ごとの一括書き出しは Phase C の `poe2_pob_snapshot` / `poe2_pob_export_progression` を使う。
 
 | ツール | 主な指定 |
 |---|---|
@@ -74,6 +74,19 @@ Muse の stdio サーバー設定例。最初の引数に続くパスをプロ�
 - **優先制御と再現性**：実評価 1 回ごとにエンジンロックを解放して通常ツールを優先し、待機中はジョブを `paused` に遷移させる。キャッシュ・ビーム重複排除キーは「通常ノード集合＋確定済み `node_overrides`」で、属性割り当て違いを別ツリーとして扱う。探索途中はソフトペナルティと優先修復で進め、最終形のみハード制約（レベル帯前提の元素耐性・属性要求・Life/ES 目安・`require_nodes`）を適用する。
 
 [Windows デスクトップ版との近傍評価の照合](docs/phase-b-windows-verification-ja.md)
+
+### 遷移表（v0.2.2 Phase C）
+
+名前付きスロットの現在確定状態（XML・`node_overrides`・スキル・Config・装備テンプレート・`patch`/`league`・`source`）をスロットとは別のメモリストア（最大 32 件、上限超過時は上書きせず構造化拒否）へ不変キャプチャし、指定順の PoB 共有コード列と型付き差分 JSON を出力する。Markdown 表への整形は呼び出し側で行う。
+
+| ツール | 主な指定と挙動 |
+|---|---|
+| `poe2_pob_snapshot` | `slot` と `label`（1〜120 文字）。元のスロットや実行中の最適化ジョブを変更・混在させず、固定版ツリー/クラスガードを通してスナップショットを保存し、`snapshot_id` と状態要約を返す。 |
+| `poe2_pob_export_progression` | `snapshots[]`（1〜32 件の順序付き `snapshot_id` 列）。再計算やジョブ実行を行わず、`poe2_pob_export` と共通のコード変換による PoB 共有コード列と、ノード追加/削除/武器セット間移動、属性割り当てと `auto` 来歴、スキルグループ/ジェム順序・重複・メイン切替、Config の `Input` / `Placeholder`、測定 stats と不明値（`null`）の差分を JSON で返す。 |
+
+- **出所と不変性**：保存値（`pob_saved_stats`）と再計算値（`pob_recalculated`）、XML 読込で来歴不明の `auto` / `gear_customized`（`null`）、およびキャプチャ時点の `patch` / `league` をそのまま保持し、混在時はトップレベルを `mixed` と警告で明示する。サーバーの `lifespan` 終了時にスナップショットストアを解放する。
+
+[Windows デスクトップでの3レベル帯の照合と装備別の比較](docs/phase-c-windows-verification-ja.md)
 
 例えば load 後に、次の引数で Boots の候補を比較できる。現在装備に指定 mod がなければ理由を返す。
 

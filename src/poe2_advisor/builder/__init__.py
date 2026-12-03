@@ -1,4 +1,4 @@
-"""PoE2 Phase A/B build creation, editing, evaluation, and tree optimization domain package."""
+"""PoE2 Phase A/B/C build creation, editing, evaluation, tree optimization, and progression domain package."""
 
 from .editor import (
     apply_config_xml,
@@ -46,6 +46,17 @@ from .optimizer import (
     prioritize_frontier_for_repair,
     run_tree_optimization,
 )
+from .progression import (
+    MAX_LABEL_LENGTH,
+    MAX_SNAPSHOTS,
+    BuildSnapshot,
+    SnapshotStore,
+    capture_build_snapshot,
+    diff_snapshots,
+    encode_pob_code,
+    snapshot_to_created_result,
+    snapshot_to_progression_entry,
+)
 from .templates import (
     GearTemplateName,
     load_template_catalog,
@@ -89,6 +100,9 @@ __all__ = [
     "JobManager",
     "JobState",
     "MAX_EVAL_NEIGHBORS_RECALCS",
+    "MAX_LABEL_LENGTH",
+    "MAX_SNAPSHOTS",
+    "BuildSnapshot",
     "NeighborEvaluation",
     "NeighborSkipped",
     "NeighborsOutcome",
@@ -98,6 +112,7 @@ __all__ = [
     "OptimizeMethod",
     "QuestRewardInfo",
     "SearchState",
+    "SnapshotStore",
     "SpecTreeState",
     "TreeCacheKey",
     "TreeEvaluator",
@@ -113,10 +128,13 @@ __all__ = [
     "assess_constraints",
     "build_constraint_spec",
     "build_empty_xml",
+    "capture_build_snapshot",
     "compute_frontier",
     "compute_tree_gain",
     "default_campaign_penalty",
     "deterministic_shortest_path",
+    "diff_snapshots",
+    "encode_pob_code",
     "ensure_pinned_enemy_level_xml",
     "evaluate_neighbors",
     "extract_pareto",
@@ -130,6 +148,8 @@ __all__ = [
     "run_tree_optimization",
     "select_level_band",
     "serialize_xml",
+    "snapshot_to_created_result",
+    "snapshot_to_progression_entry",
     "validate_node_overrides",
     "verify_gear_template_applied",
 ]
