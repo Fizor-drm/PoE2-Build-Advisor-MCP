@@ -28,8 +28,8 @@ def test_trust_env_rejects_other_values(monkeypatch):
 
 def test_trust_env_sanitizes_ipv6_no_proxy(monkeypatch):
     monkeypatch.setenv("POE2_ADVISOR_TRUST_ENV", "1")
-    monkeypatch.setenv("NO_PROXY", "localhost,::1,[::1],127.0.0.1")
     monkeypatch.delenv("no_proxy", raising=False)
+    monkeypatch.setenv("NO_PROXY", "localhost,::1,[::1],127.0.0.1")
     assert settings.trust_env() is True
     assert os.environ["NO_PROXY"] == "localhost,127.0.0.1"
 
